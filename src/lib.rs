@@ -1098,10 +1098,13 @@ impl NovaEventsContract {
     ///
     /// - If the event has no resale rules configured, this behaves exactly
     ///   like `transfer_ticket`: a free ownership reassignment, no USDC moves.
-    /// - If resale rules are set, `price` must be positive and no greater
-    ///   than the configured max price. USDC is transferred from `to` to
-    ///   `from`, minus a royalty (`royalty_bps` of `price`) which is routed
-    ///   directly to the organizer and recorded on-chain via `get_royalties`.
+    /// - If resale rules are set, `price` must be either zero (a free gift,
+    ///   same as `transfer_ticket` — resale rules cap what a *paid* resale
+    ///   may charge, they don't block a free transfer) or positive and no
+    ///   greater than the configured max price. For a positive price, USDC
+    ///   is transferred from `to` to `from`, minus a royalty (`royalty_bps`
+    ///   of `price`) which is routed directly to the organizer and recorded
+    ///   on-chain via `get_royalties`.
     ///
     /// Rules enforced (shared with `transfer_ticket`):
     /// - `from` must be the current ticket owner and must authorize the call.
@@ -1114,8 +1117,8 @@ impl NovaEventsContract {
     /// Errors:
     /// - `ContractPaused`, `EventNotFound`, `TicketNotFound`, `EventNotActive`,
     /// - `NotOwner`, `InvalidRecipient`, `AlreadyRedeemed`,
-    /// - `ResalePriceExceedsCap` if resale rules are set and `price` is not
-    ///   positive or exceeds the configured max price.
+    /// - `ResalePriceExceedsCap` if resale rules are set and `price` is
+    ///   negative, or positive and exceeds the configured max price.
     /// - `TooManyRoyalties` if the per-event royalty record cap is reached.
     pub fn resell_ticket(
         env: Env,
