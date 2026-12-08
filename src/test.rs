@@ -3215,3 +3215,79 @@ fn test_sponsor_event_rejects_negative_amount() {
     // No sponsorship record must have been created.
     assert_eq!(client.get_sponsorships(&event_id).len(), 0);
 }
+
+#[test]
+fn test_create_event_sets_a_nonzero_ttl() {
+    // Soroban persistent entries expire once their TTL reaches zero unless
+    // extended. create_event used to never call extend_ttl at all, so every
+    // event, tier list, and the organizer's event index would eventually
+    // become unreadable with no way to prevent or recover from it.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id));
+        assert!(ttl > 0, "a freshly-created event must have a nonzero TTL");
+        assert_eq!(ttl, TTL_EXTEND_TO);
+
+        let tiers_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Tiers(event_id));
+        assert_eq!(tiers_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_bump_event_ttl_renews_an_aging_event() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    // Advance the ledger until the event's TTL has dropped below the
+    // re-extend threshold, simulating a long-quiet event.
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.bump_event_ttl(&event_id);
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_bump_event_ttl_rejects_unknown_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+
+    let result = client.try_bump_event_ttl(&999_u32);
+    assert_eq!(result, Err(Ok(Error::EventNotFound)));
+}

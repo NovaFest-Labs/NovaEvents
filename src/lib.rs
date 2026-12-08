@@ -25,6 +25,31 @@ const MAX_ROYALTIES: u32 = 800;
 /// get_events_by_organizer, which scans the full list.
 const MAX_EVENTS_PER_ORGANIZER: u32 = 1_000;
 
+/// Soroban persistent storage entries expire (become unreadable) once their
+/// TTL — the number of ledgers left until expiry — reaches zero, unless it is
+/// extended via `extend_ttl`. At ~5s/ledger this is roughly 30 days of
+/// ledgers; `create_event` bumps every entity it writes to this on creation
+/// so a fresh event survives a month with zero further activity, and
+/// `bump_event_ttl` lets anyone (no auth required — this can only extend an
+/// entry's life, never shorten or expose anything) renew it again, e.g. an
+/// off-chain keeper job calling it periodically for events still worth
+/// keeping readable.
+const TTL_EXTEND_TO: u32 = 518_400;
+/// Only re-extend once the remaining TTL drops below this, so a bump that's
+/// already fresh doesn't cost a write for nothing.
+const TTL_EXTEND_THRESHOLD: u32 = 100_000;
+
+/// Extends `key`'s persistent-storage TTL to `TTL_EXTEND_TO` ledgers if it
+/// has dropped below `TTL_EXTEND_THRESHOLD`. See `TTL_EXTEND_TO` above.
+fn bump_ttl<K>(env: &Env, key: &K)
+where
+    K: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    env.storage()
+        .persistent()
+        .extend_ttl(key, TTL_EXTEND_THRESHOLD, TTL_EXTEND_TO);
+}
+
 // ─── Error enum ───────────────────────────────────────────────────────────────
 
 /// All structured failure codes returned by the contract.
@@ -498,7 +523,7 @@ impl NovaEventsContract {
             .unwrap_or_else(|| Vec::new(&env));
         organizer_events.push_back(event_id);
         env.storage().persistent().set(
-            &DataKey::OrganizerEvents(organizer_clone),
+            &DataKey::OrganizerEvents(organizer_clone.clone()),
             &organizer_events,
         );
 
@@ -523,6 +548,12 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Sponsorships(event_id), &empty_s);
+
+        bump_ttl(&env, &DataKey::Event(event_id));
+        bump_ttl(&env, &DataKey::OrganizerEvents(organizer_clone));
+        bump_ttl(&env, &DataKey::Tiers(event_id));
+        bump_ttl(&env, &DataKey::TicketCounter(event_id));
+        bump_ttl(&env, &DataKey::Sponsorships(event_id));
 
         Ok(event_id)
     }
@@ -1368,6 +1399,46 @@ impl NovaEventsContract {
             &amount,
         );
 
+        Ok(())
+    }
+
+    /// Renews `event_id`'s persistent-storage TTL (see `TTL_EXTEND_TO`), so
+    /// an event that's gone quiet — no new tickets, resales, or
+    /// sponsorships to otherwise bump its entries — doesn't silently become
+    /// unreadable once its TTL lapses.
+    ///
+    /// Who may call:
+    /// - Anyone, no authorization required: this can only extend an entry's
+    ///   life, never shorten it or expose anything not already public via
+    ///   `get_event`/`get_tiers`/`get_sponsorships`.
+    ///
+    /// Errors:
+    /// - `EventNotFound` if no event exists with the supplied id.
+    pub fn bump_event_ttl(env: Env, event_id: u32) -> Result<(), Error> {
+        if !env.storage().persistent().has(&DataKey::Event(event_id)) {
+            return Err(Error::EventNotFound);
+        }
+        bump_ttl(&env, &DataKey::Event(event_id));
+        bump_ttl(&env, &DataKey::Tiers(event_id));
+        bump_ttl(&env, &DataKey::TicketCounter(event_id));
+        bump_ttl(&env, &DataKey::Sponsorships(event_id));
+        if env.storage().persistent().has(&DataKey::Payouts(event_id)) {
+            bump_ttl(&env, &DataKey::Payouts(event_id));
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::ResaleRules(event_id))
+        {
+            bump_ttl(&env, &DataKey::ResaleRules(event_id));
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Royalties(event_id))
+        {
+            bump_ttl(&env, &DataKey::Royalties(event_id));
+        }
         Ok(())
     }
 
