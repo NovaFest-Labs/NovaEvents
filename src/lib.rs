@@ -1560,6 +1560,44 @@ impl NovaEventsContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    /// Returns the subset of `organizer`'s events currently in `status`.
+    ///
+    /// Scans only that organizer's own event IDs (via `get_events_by_organizer`),
+    /// not every event ever created, so cost stays proportional to how many
+    /// events this one organizer has run rather than the whole contract.
+    ///
+    /// Who may call:
+    /// - Publicly readable by any caller.
+    ///
+    /// Errors:
+    /// - Never errors; returns an empty `Vec` if none of the organizer's
+    ///   events are in `status`.
+    pub fn get_organizer_events_by_status(
+        env: Env,
+        organizer: Address,
+        status: EventStatus,
+    ) -> Vec<u32> {
+        let event_ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OrganizerEvents(organizer))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let mut matching = Vec::new(&env);
+        for event_id in event_ids.iter() {
+            if let Some(event) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Event>(&DataKey::Event(event_id))
+            {
+                if event.status == status {
+                    matching.push_back(event_id);
+                }
+            }
+        }
+        matching
+    }
+
     /// Returns the number of tickets sold for `event_id`.
     ///
     /// Who may call:

@@ -2261,6 +2261,43 @@ fn test_get_events_by_organizer_isolation_between_organizers() {
     assert!(!a_events.contains(b_second));
 }
 
+// ─── get_organizer_events_by_status tests ────────────────────────────────
+
+#[test]
+fn test_get_organizer_events_by_status_filters_to_active_only() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    let active_id = create_test_event(&env, &client, &organizer);
+    let ended_id = create_test_event(&env, &client, &organizer);
+    client.end_event(&organizer, &ended_id);
+
+    let active_only = client.get_organizer_events_by_status(&organizer, &EventStatus::Active);
+    assert_eq!(active_only.len(), 1);
+    assert_eq!(active_only.get(0).unwrap(), active_id);
+
+    let ended_only = client.get_organizer_events_by_status(&organizer, &EventStatus::Ended);
+    assert_eq!(ended_only.len(), 1);
+    assert_eq!(ended_only.get(0).unwrap(), ended_id);
+}
+
+#[test]
+fn test_get_organizer_events_by_status_empty_for_unmatched_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    create_test_event(&env, &client, &organizer);
+
+    let cancelled_only = client.get_organizer_events_by_status(&organizer, &EventStatus::Cancelled);
+    assert_eq!(cancelled_only.len(), 0);
+}
+
 // ─── cancel_event tests (issue #24) ──────────────────────────────────────────
 
 #[test]
