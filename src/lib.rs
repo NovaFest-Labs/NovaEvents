@@ -1477,6 +1477,26 @@ impl NovaEventsContract {
     ///
     /// Errors:
     /// - `TicketNotFound` if no ticket exists with the supplied id.
+    /// Returns how many more tickets `tier_index` can sell for `event_id`
+    /// (`supply_cap - tickets_sold`), so a caller can check before attempting
+    /// `buy_tickets` rather than discovering `TierSoldOut` from a failed tx.
+    ///
+    /// Errors:
+    /// - `TiersNotFound` if `event_id` does not correspond to a known event.
+    /// - `InvalidTier` if `tier_index` is out of range for the event's tiers.
+    pub fn get_tier_availability(env: Env, event_id: u32, tier_index: u32) -> Result<u32, Error> {
+        let tiers: Vec<TicketTier> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Tiers(event_id))
+            .ok_or(Error::TiersNotFound)?;
+        if tier_index >= tiers.len() {
+            return Err(Error::InvalidTier);
+        }
+        let tier: TicketTier = tiers.get(tier_index).unwrap();
+        Ok(tier.supply_cap - tier.tickets_sold)
+    }
+
     pub fn get_ticket(env: Env, event_id: u32, ticket_id: u32) -> Result<Ticket, Error> {
         env.storage()
             .persistent()

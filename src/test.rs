@@ -128,6 +128,51 @@ fn test_get_tiers_rejected_for_an_event_that_was_never_created() {
     assert_eq!(result, Err(Ok(Error::TiersNotFound)));
 }
 
+// ─── get_tier_availability tests ─────────────────────────────────────────────
+
+#[test]
+fn test_get_tier_availability_reflects_supply_cap_minus_tickets_sold() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    // default_tiers' tier 0 has supply_cap 100 and starts with none sold.
+    assert_eq!(client.get_tier_availability(&event_id, &0), 100);
+
+    client.buy_tickets(&buyer, &event_id, &0, &3);
+    assert_eq!(client.get_tier_availability(&event_id, &0), 97);
+}
+
+#[test]
+fn test_get_tier_availability_rejects_an_out_of_range_tier_index() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    let result = client.try_get_tier_availability(&event_id, &99);
+    assert_eq!(result, Err(Ok(Error::InvalidTier)));
+}
+
+#[test]
+fn test_get_tier_availability_rejected_for_an_event_that_was_never_created() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+
+    let result = client.try_get_tier_availability(&999, &0);
+    assert_eq!(result, Err(Ok(Error::TiersNotFound)));
+}
+
 #[test]
 fn test_multiple_events_get_distinct_ids() {
     let env = Env::default();
