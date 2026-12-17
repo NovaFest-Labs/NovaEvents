@@ -30,6 +30,32 @@ fn setup(
     (token_addr, token_admin_client, contract_id, client)
 }
 
+#[test]
+fn test_get_contract_version_is_public_and_returns_semver() {
+    let env = Env::default();
+    let contract_id = env.register(NovaEventsContract, ());
+    let client = NovaEventsContractClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.get_contract_version(),
+        String::from_str(&env, "1.1.0")
+    );
+}
+
+#[test]
+fn test_get_limits_returns_the_contract_bounds_without_initialization() {
+    let env = Env::default();
+    let contract_id = env.register(NovaEventsContract, ());
+    let client = NovaEventsContractClient::new(&env, &contract_id);
+    let limits = client.get_limits();
+
+    assert_eq!(limits.max_tiers, MAX_TIERS);
+    assert_eq!(limits.max_sponsorships, MAX_SPONSORSHIPS);
+    assert_eq!(limits.max_payouts, MAX_PAYOUTS);
+    assert_eq!(limits.max_royalties, MAX_ROYALTIES);
+    assert_eq!(limits.max_events_per_organizer, MAX_EVENTS_PER_ORGANIZER);
+}
+
 fn default_tiers(env: &Env) -> Vec<TierInput> {
     vec![
         env,
@@ -37,13 +63,85 @@ fn default_tiers(env: &Env) -> Vec<TierInput> {
             name: String::from_str(env, "General"),
             price: 10_000_000_i128, // 1 USDC
             supply_cap: 100,
+            max_per_buyer: None,
         },
         TierInput {
             name: String::from_str(env, "VIP"),
             price: 50_000_000_i128, // 5 USDC
             supply_cap: 20,
+            max_per_buyer: None,
         },
     ]
+}
+
+#[test]
+fn test_batch_claim_ticket_refunds_refunds_all_tickets() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &3);
+    client.cancel_event(&organizer, &event_id);
+
+    let refunded = client.batch_claim_ticket_refunds(&buyer, &event_id, &ticket_ids);
+
+    assert_eq!(refunded, 30_000_000_i128);
+    assert_eq!(
+        TokenClient::new(&env, &token_addr).balance(&buyer),
+        100_000_000_i128
+    );
+    for i in 0..ticket_ids.len() {
+        assert!(client.is_ticket_refunded(&event_id, &ticket_ids.get(i).unwrap()));
+    }
+}
+
+#[test]
+fn test_batch_claim_ticket_refunds_fails_atomically_on_already_refunded_ticket() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &2);
+    let first_ticket = ticket_ids.get(0).unwrap();
+    let second_ticket = ticket_ids.get(1).unwrap();
+    client.cancel_event(&organizer, &event_id);
+    client.claim_ticket_refund(&buyer, &event_id, &first_ticket);
+    let balance_before = TokenClient::new(&env, &token_addr).balance(&buyer);
+
+    let result = client.try_batch_claim_ticket_refunds(
+        &buyer,
+        &event_id,
+        &vec![&env, second_ticket, first_ticket],
+    );
+
+    assert_eq!(result, Err(Ok(Error::AlreadyRefunded)));
+    assert!(!client.is_ticket_refunded(&event_id, &second_ticket));
+    assert_eq!(
+        TokenClient::new(&env, &token_addr).balance(&buyer),
+        balance_before
+    );
+}
+
+#[test]
+fn test_batch_claim_ticket_refunds_empty_list_returns_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.cancel_event(&organizer, &event_id);
+
+    assert_eq!(
+        client.batch_claim_ticket_refunds(&buyer, &event_id, &Vec::new(&env)),
+        0
+    );
 }
 
 fn create_test_event(env: &Env, client: &NovaEventsContractClient, organizer: &Address) -> u32 {
@@ -56,6 +154,56 @@ fn create_test_event(env: &Env, client: &NovaEventsContractClient, organizer: &A
         &500_000_000_i128,
         &default_tiers(env),
     )
+}
+
+#[test]
+fn test_buy_tickets_enforces_tier_max_per_buyer_across_calls() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let other_buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&other_buyer, &100_000_000_i128);
+    let tiers = vec![
+        &env,
+        TierInput {
+            name: String::from_str(&env, "Limited"),
+            price: 10_000_000_i128,
+            supply_cap: 10,
+            max_per_buyer: Some(2),
+        },
+    ];
+    let event_id = client.create_event(
+        &organizer,
+        &String::from_str(&env, "Limited Event"),
+        &String::from_str(&env, "Description"),
+        &String::from_str(&env, "Venue"),
+        &1_750_000_000_u64,
+        &100_000_000_i128,
+        &tiers,
+    );
+
+    let buyer_ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &1);
+    client.buy_tickets(&buyer, &event_id, &0, &1);
+    assert_eq!(
+        client.try_buy_tickets(&buyer, &event_id, &0, &1),
+        Err(Ok(Error::MaxPerBuyerExceeded))
+    );
+    client.buy_tickets(&other_buyer, &event_id, &0, &1);
+    client.transfer_ticket(
+        &buyer,
+        &event_id,
+        &buyer_ticket_ids.get(0).unwrap(),
+        &other_buyer,
+    );
+
+    assert_eq!(client.buy_tickets(&buyer, &event_id, &0, &1).len(), 1);
+    assert_eq!(
+        client.try_buy_tickets(&other_buyer, &event_id, &0, &1),
+        Err(Ok(Error::MaxPerBuyerExceeded))
+    );
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -98,13 +246,20 @@ fn test_create_event() {
     let event_id = create_test_event(&env, &client, &organizer);
     let events = env.events().all();
     assert_eq!(
-        events.get(events.len() - 1).unwrap(),
-        (
-            contract_id,
-            vec![&env, Symbol::new(&env, "event_created").into_val(&env)],
-            (event_id, organizer.clone(), String::from_str(&env, "Stellar Summit"))
-                .into_val(&env),
-        )
+        events.filter_by_contract(&contract_id),
+        vec![
+            &env,
+            (
+                contract_id,
+                vec![&env, Symbol::new(&env, "event_created").into_val(&env)],
+                (
+                    event_id,
+                    organizer.clone(),
+                    String::from_str(&env, "Stellar Summit")
+                )
+                    .into_val(&env),
+            )
+        ]
     );
 
     assert_eq!(event_id, 0);
@@ -236,6 +391,7 @@ fn test_create_event_at_organizer_cap_then_one_more_rejected() {
             name: String::from_str(&env, "GA"),
             price: 1_i128,
             supply_cap: 1,
+            max_per_buyer: None,
         },
     ];
 
@@ -546,6 +702,7 @@ fn test_sold_out_tier_blocks_purchase() {
             name: String::from_str(&env, "Limited"),
             price: 10_000_000_i128,
             supply_cap: 1,
+            max_per_buyer: None,
         },
     ];
     let event_id = client.create_event(
@@ -790,6 +947,7 @@ fn test_zero_price_tier_rejected() {
             name: String::from_str(&env, "Free"),
             price: 0,
             supply_cap: 50,
+            max_per_buyer: None,
         },
     ];
 
@@ -850,12 +1008,15 @@ fn test_update_event_details_happy_path() {
 
     let events = env.events().all();
     assert_eq!(
-        events.get(events.len() - 1).unwrap(),
-        (
-            contract_id,
-            vec![&env, Symbol::new(&env, "event_updated").into_val(&env)],
-            (event_id,).into_val(&env),
-        )
+        events.filter_by_contract(&contract_id),
+        vec![
+            &env,
+            (
+                contract_id,
+                vec![&env, Symbol::new(&env, "event_updated").into_val(&env)],
+                (event_id,).into_val(&env),
+            )
+        ]
     );
 
     let event = client.get_event(&event_id);
@@ -1103,6 +1264,7 @@ fn test_create_event_with_too_many_tiers_rejected() {
             name: String::from_str(&env, "Tier"),
             price: 10_000_000_i128,
             supply_cap: 10,
+            max_per_buyer: None,
         });
     }
 
@@ -1133,6 +1295,7 @@ fn test_zero_supply_cap_tier_rejected() {
             name: String::from_str(&env, "Ghost"),
             price: 10_000_000_i128,
             supply_cap: 0,
+            max_per_buyer: None,
         },
     ];
 
@@ -1164,6 +1327,7 @@ fn test_empty_tier_name_rejected() {
             name: String::from_str(&env, ""),
             price: 10_000_000_i128,
             supply_cap: 50,
+            max_per_buyer: None,
         },
     ];
 
@@ -2109,12 +2273,15 @@ fn test_buy_tickets_happy_path_and_supply_check() {
     let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &3);
     let events = env.events().all();
     assert_eq!(
-        events.get(events.len() - 1).unwrap(),
-        (
-            contract_id,
-            vec![&env, Symbol::new(&env, "tickets_purchased").into_val(&env)],
-            (event_id, 0_u32, buyer.clone(), 3_u32, ticket_ids.clone()).into_val(&env),
-        )
+        events.filter_by_contract(&contract_id),
+        vec![
+            &env,
+            (
+                contract_id,
+                vec![&env, Symbol::new(&env, "tickets_purchased").into_val(&env)],
+                (event_id, 0_u32, buyer.clone(), 3_u32, ticket_ids.clone()).into_val(&env),
+            )
+        ]
     );
     assert_eq!(ticket_ids.len(), 3);
     assert_eq!(ticket_ids.get(0).unwrap(), 0);
@@ -2136,15 +2303,15 @@ fn test_buy_tickets_happy_path_and_supply_check() {
     assert_eq!(tiers.get(0).unwrap().tickets_sold, 3);
 
     // Buying 0 tickets fails
-    let before = env.events().all().len();
+    let before = env.events().all().events().len();
     let zero_res = client.try_buy_tickets(&buyer, &event_id, &0, &0);
     assert_eq!(zero_res, Err(Ok(Error::InvalidAmount)));
-    assert_eq!(env.events().all().len(), before);
+    assert_eq!(env.events().all().events().len(), before);
 
     // Exceeding supply (97 remaining, asking 98) fails atomically
     let overflow_res = client.try_buy_tickets(&buyer, &event_id, &0, &98);
     assert_eq!(overflow_res, Err(Ok(Error::TierSoldOut)));
-    assert_eq!(env.events().all().len(), before);
+    assert_eq!(env.events().all().events().len(), before);
 
     // Single buy_ticket still works seamlessly
     let single_id = client.buy_ticket(&buyer, &event_id, &0);
@@ -2213,12 +2380,15 @@ fn test_pause_unpause_access_control() {
     client.unpause(&admin);
     let events = env.events().all();
     assert_eq!(
-        events.get(events.len() - 1).unwrap(),
-        (
-            contract_id,
-            vec![&env, Symbol::new(&env, "unpaused").into_val(&env)],
-            (admin,).into_val(&env),
-        )
+        events.filter_by_contract(&contract_id),
+        vec![
+            &env,
+            (
+                contract_id,
+                vec![&env, Symbol::new(&env, "unpaused").into_val(&env)],
+                (admin,).into_val(&env),
+            )
+        ]
     );
     assert!(!client.is_paused());
 }
@@ -3252,6 +3422,7 @@ fn test_buy_tickets_quantity_overflow_returns_tier_sold_out() {
             name: String::from_str(&env, "Overflow"),
             price: 1_i128,
             supply_cap: 2,
+            max_per_buyer: None,
         },
     ];
     let event_id = client.create_event(
