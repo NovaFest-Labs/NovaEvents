@@ -3,6 +3,7 @@ name = "nova-events"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
 description = "Transparent event management on Stellar — sponsorship funding, multi-tier ticketing, and on-chain payouts, settled in USDC."
 repository = "https://github.com/NovaFest-Labs/NovaEvents"
 

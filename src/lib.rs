@@ -365,6 +365,10 @@ impl NovaEventsContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::EventCounter, &0u32);
+        env.events().publish(
+            (String::from_str(&env, "ContractInitialized"), admin),
+            token,
+        );
         Ok(())
     }
 
@@ -390,6 +394,10 @@ impl NovaEventsContract {
             return Err(Error::Unauthorized);
         }
         env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish(
+            (String::from_str(&env, "ContractPaused"), admin),
+            (),
+        );
         Ok(())
     }
 
@@ -817,6 +825,10 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+        env.events().publish(
+            (String::from_str(&env, "TicketRedeemed"), (event_id, ticket_id)),
+            organizer,
+        );
         Ok(())
     }
 
