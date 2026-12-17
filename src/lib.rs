@@ -25,6 +25,13 @@ const MAX_ROYALTIES: u32 = 800;
 /// get_events_by_organizer, which scans the full list.
 const MAX_EVENTS_PER_ORGANIZER: u32 = 1_000;
 
+/// Maximum event name length (bytes) accepted by create/update details.
+const MAX_NAME_LEN: u32 = 100;
+/// Maximum event description length (bytes) accepted by create/update details.
+const MAX_DESCRIPTION_LEN: u32 = 2_000;
+/// Maximum event venue length (bytes) accepted by create/update details.
+const MAX_VENUE_LEN: u32 = 200;
+
 /// Soroban persistent storage entries expire (become unreadable) once their
 /// TTL — the number of ledgers left until expiry — reaches zero, unless it is
 /// extended via `extend_ttl`. At ~5s/ledger this is roughly 30 days of
@@ -135,6 +142,14 @@ pub enum Error {
     AlreadyRefunded = 36,
     /// The caller has no sponsorship on this event to refund.
     NoRefundDue = 37,
+    /// Event name exceeds the maximum allowed length.
+    NameTooLong = 38,
+    /// Event description exceeds the maximum allowed length.
+    DescriptionTooLong = 39,
+    /// Event venue exceeds the maximum allowed length.
+    VenueTooLong = 40,
+    /// No admin transfer proposal is pending.
+    NoPendingAdminProposal = 41,
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -316,6 +331,8 @@ pub enum DataKey {
     /// Running total refunded for an event via claim_ticket_refund /
     /// claim_sponsorship_refund. Read by get_event_summary.
     RefundedTotal(u32),
+    /// Proposed new admin address for the two-step admin transfer flow.
+    ProposedAdmin,
 }
 
 fn require_not_paused(env: &Env) -> Result<(), Error> {
@@ -468,11 +485,20 @@ impl NovaEventsContract {
         if name.is_empty() {
             return Err(Error::EmptyName);
         }
+        if name.len() > MAX_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
         if description.is_empty() {
             return Err(Error::EmptyDescription);
         }
+        if description.len() > MAX_DESCRIPTION_LEN {
+            return Err(Error::DescriptionTooLong);
+        }
         if venue.is_empty() {
             return Err(Error::EmptyVenue);
+        }
+        if venue.len() > MAX_VENUE_LEN {
+            return Err(Error::VenueTooLong);
         }
         if date_unix < env.ledger().timestamp() {
             return Err(Error::DateInPast);
@@ -628,11 +654,20 @@ impl NovaEventsContract {
         if name.is_empty() {
             return Err(Error::EmptyName);
         }
+        if name.len() > MAX_NAME_LEN {
+            return Err(Error::NameTooLong);
+        }
         if description.is_empty() {
             return Err(Error::EmptyDescription);
         }
+        if description.len() > MAX_DESCRIPTION_LEN {
+            return Err(Error::DescriptionTooLong);
+        }
         if venue.is_empty() {
             return Err(Error::EmptyVenue);
+        }
+        if venue.len() > MAX_VENUE_LEN {
+            return Err(Error::VenueTooLong);
         }
         if date_unix < env.ledger().timestamp() {
             return Err(Error::DateInPast);
@@ -1472,6 +1507,11 @@ impl NovaEventsContract {
             &recipient,
             &amount,
         );
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "payout_disbursed"),),
+            (event_id, recipient.clone(), amount),
+        );
 
         Ok(())
     }
@@ -1737,6 +1777,59 @@ impl NovaEventsContract {
             return Err(Error::Unauthorized);
         }
         env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::ProposedAdmin);
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "admin_changed"),),
+            (stored_admin, new_admin),
+        );
+        Ok(())
+    }
+
+    /// Proposes a new admin. The proposed address must later call `accept_admin`.
+    pub fn propose_admin(
+        env: Env,
+        current_admin: Address,
+        proposed: Address,
+    ) -> Result<(), Error> {
+        current_admin.require_auth();
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        if current_admin != stored_admin {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposedAdmin, &proposed);
+        Ok(())
+    }
+
+    /// Accepts a pending admin proposal and rotates admin to the caller.
+    pub fn accept_admin(env: Env, proposed: Address) -> Result<(), Error> {
+        proposed.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedAdmin)
+            .ok_or(Error::NoPendingAdminProposal)?;
+        if proposed != pending {
+            return Err(Error::Unauthorized);
+        }
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        env.storage().instance().set(&DataKey::Admin, &proposed);
+        env.storage().instance().remove(&DataKey::ProposedAdmin);
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "admin_changed"),),
+            (old_admin, proposed),
+        );
         Ok(())
     }
 
