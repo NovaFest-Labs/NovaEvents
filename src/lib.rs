@@ -2,7 +2,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, token::Client as TokenClient, Address,
-    Env, String, Vec,
+    Env, String, Symbol, Vec,
 };
 
 /// Maximum number of ticket tiers allowed per event.
@@ -414,6 +414,9 @@ impl NovaEventsContract {
             return Err(Error::Unauthorized);
         }
         env.storage().instance().set(&DataKey::Paused, &false);
+        #[allow(deprecated)]
+        env.events()
+            .publish((Symbol::new(&env, "unpaused"),), (admin,));
         Ok(())
     }
 
@@ -507,6 +510,7 @@ impl NovaEventsContract {
             .set(&DataKey::EventCounter, &(event_id + 1));
 
         let organizer_clone = organizer.clone();
+        let event_name = name.clone();
 
         env.storage().persistent().set(
             &DataKey::Event(event_id),
@@ -558,10 +562,16 @@ impl NovaEventsContract {
             .set(&DataKey::Sponsorships(event_id), &empty_s);
 
         bump_ttl(&env, &DataKey::Event(event_id));
-        bump_ttl(&env, &DataKey::OrganizerEvents(organizer_clone));
+        bump_ttl(&env, &DataKey::OrganizerEvents(organizer_clone.clone()));
         bump_ttl(&env, &DataKey::Tiers(event_id));
         bump_ttl(&env, &DataKey::TicketCounter(event_id));
         bump_ttl(&env, &DataKey::Sponsorships(event_id));
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "event_created"),),
+            (event_id, organizer_clone, event_name),
+        );
 
         Ok(event_id)
     }
@@ -636,6 +646,9 @@ impl NovaEventsContract {
             .persistent()
             .set(&DataKey::Event(event_id), &event);
 
+        #[allow(deprecated)]
+        env.events()
+            .publish((Symbol::new(&env, "event_updated"),), (event_id,));
         Ok(())
     }
 
@@ -762,6 +775,11 @@ impl NovaEventsContract {
             &total_price,
         );
 
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "tickets_purchased"),),
+            (event_id, tier_index, buyer, quantity, ticket_ids.clone()),
+        );
         Ok(ticket_ids)
     }
 

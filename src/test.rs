@@ -2,9 +2,9 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{Address as _, Events as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
-    vec, Address, Env, String,
+    vec, Address, Env, IntoVal, String, Symbol,
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -91,11 +91,21 @@ fn test_create_event() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (_, _, _, client) = setup(&env);
+    let (_, _, contract_id, client) = setup(&env);
     assert_eq!(client.event_count(), 0);
 
     let organizer = Address::generate(&env);
     let event_id = create_test_event(&env, &client, &organizer);
+    let events = env.events().all();
+    assert_eq!(
+        events.get(events.len() - 1).unwrap(),
+        (
+            contract_id,
+            vec![&env, Symbol::new(&env, "event_created").into_val(&env)],
+            (event_id, organizer.clone(), String::from_str(&env, "Stellar Summit"))
+                .into_val(&env),
+        )
+    );
 
     assert_eq!(event_id, 0);
     assert_eq!(client.event_count(), 1);
@@ -825,7 +835,7 @@ fn test_update_event_details_happy_path() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (_, _, _, client) = setup(&env);
+    let (_, _, contract_id, client) = setup(&env);
     let organizer = Address::generate(&env);
     let event_id = create_test_event(&env, &client, &organizer);
 
@@ -836,6 +846,16 @@ fn test_update_event_details_happy_path() {
         &String::from_str(&env, "Updated description"),
         &String::from_str(&env, "New York"),
         &1_800_000_000_u64,
+    );
+
+    let events = env.events().all();
+    assert_eq!(
+        events.get(events.len() - 1).unwrap(),
+        (
+            contract_id,
+            vec![&env, Symbol::new(&env, "event_updated").into_val(&env)],
+            (event_id,).into_val(&env),
+        )
     );
 
     let event = client.get_event(&event_id);
@@ -2078,7 +2098,7 @@ fn test_buy_tickets_happy_path_and_supply_check() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (token_addr, token_admin, _, client) = setup(&env);
+    let (token_addr, token_admin, contract_id, client) = setup(&env);
     let organizer = Address::generate(&env);
     let buyer = Address::generate(&env);
     token_admin.mint(&buyer, &1_000_000_000_i128);
@@ -2087,6 +2107,15 @@ fn test_buy_tickets_happy_path_and_supply_check() {
 
     // Tier 0 has 100 supply at 1 USDC (10_000_000). Buy 3 tickets.
     let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &3);
+    let events = env.events().all();
+    assert_eq!(
+        events.get(events.len() - 1).unwrap(),
+        (
+            contract_id,
+            vec![&env, Symbol::new(&env, "tickets_purchased").into_val(&env)],
+            (event_id, 0_u32, buyer.clone(), 3_u32, ticket_ids.clone()).into_val(&env),
+        )
+    );
     assert_eq!(ticket_ids.len(), 3);
     assert_eq!(ticket_ids.get(0).unwrap(), 0);
     assert_eq!(ticket_ids.get(1).unwrap(), 1);
@@ -2107,12 +2136,15 @@ fn test_buy_tickets_happy_path_and_supply_check() {
     assert_eq!(tiers.get(0).unwrap().tickets_sold, 3);
 
     // Buying 0 tickets fails
+    let before = env.events().all().len();
     let zero_res = client.try_buy_tickets(&buyer, &event_id, &0, &0);
     assert_eq!(zero_res, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(env.events().all().len(), before);
 
     // Exceeding supply (97 remaining, asking 98) fails atomically
     let overflow_res = client.try_buy_tickets(&buyer, &event_id, &0, &98);
     assert_eq!(overflow_res, Err(Ok(Error::TierSoldOut)));
+    assert_eq!(env.events().all().len(), before);
 
     // Single buy_ticket still works seamlessly
     let single_id = client.buy_ticket(&buyer, &event_id, &0);
@@ -2157,7 +2189,7 @@ fn test_pause_unpause_access_control() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let (_, _, _, client) = setup(&env);
+    let (_, _, contract_id, client) = setup(&env);
     let admin = client.get_admin();
     let impostor = Address::generate(&env);
 
@@ -2179,6 +2211,15 @@ fn test_pause_unpause_access_control() {
 
     // Admin can unpause
     client.unpause(&admin);
+    let events = env.events().all();
+    assert_eq!(
+        events.get(events.len() - 1).unwrap(),
+        (
+            contract_id,
+            vec![&env, Symbol::new(&env, "unpaused").into_val(&env)],
+            (admin,).into_val(&env),
+        )
+    );
     assert!(!client.is_paused());
 }
 
