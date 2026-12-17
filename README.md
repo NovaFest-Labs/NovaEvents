@@ -1,5 +1,7 @@
 # NovaEvents
 
+[![CI](https://github.com/NovaFest-Labs/NovaEvents/actions/workflows/ci.yml/badge.svg)](https://github.com/NovaFest-Labs/NovaEvents/actions/workflows/ci.yml)
+
 > A Soroban smart contract platform for transparent event management on Stellar — featuring sponsorship funding, multi-tier ticketing, and automated payouts, all settled and verifiable on-chain.
 
 ## Overview
