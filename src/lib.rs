@@ -1160,6 +1160,12 @@ impl NovaEventsContract {
                 royalty_bps,
             },
         );
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "resale_rules_set"),),
+            (event_id, max_price, royalty_bps),
+        );
         Ok(())
     }
 
@@ -1249,10 +1255,15 @@ impl NovaEventsContract {
             }
 
             if price == 0 {
-                ticket.owner = to;
+                ticket.owner = to.clone();
                 env.storage()
                     .persistent()
                     .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+                #[allow(deprecated)]
+                env.events().publish(
+                    (Symbol::new(&env, "ticket_transferred"),),
+                    (event_id, ticket_id, from.clone(), to.clone()),
+                );
                 return Ok(());
             }
 
@@ -1306,11 +1317,22 @@ impl NovaEventsContract {
             if royalty > 0 {
                 token_client.transfer(&to, &event.organizer, &royalty);
             }
+
+            #[allow(deprecated)]
+            env.events().publish(
+                (Symbol::new(&env, "ticket_resold"),),
+                (event_id, ticket_id, from.clone(), to.clone(), price, royalty),
+            );
         } else {
-            ticket.owner = to;
+            ticket.owner = to.clone();
             env.storage()
                 .persistent()
                 .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+            #[allow(deprecated)]
+            env.events().publish(
+                (Symbol::new(&env, "ticket_transferred"),),
+                (event_id, ticket_id, from.clone(), to.clone()),
+            );
         }
 
         Ok(())
@@ -1371,6 +1393,12 @@ impl NovaEventsContract {
             &sponsor,
             env.current_contract_address(),
             &amount,
+        );
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "event_sponsored"),),
+            (event_id, sponsor.clone(), amount),
         );
         Ok(())
     }
