@@ -157,6 +157,10 @@ You may use AI tools to help write or understand code. However:
 
 USDC on Stellar uses 7 decimal places. `1 USDC = 10_000_000 stroops`. Use stroops (`i128`) everywhere inside the contract; convert only at the boundary where you display or input values.
 
+## Code of Conduct
+
+This project follows the [Contributor Covenant Code of Conduct](./CODE_OF_CONDUCT.md). By participating, you agree to uphold it. Report unacceptable behavior via [GitHub's private vulnerability reporting](https://github.com/NovaFest-Labs/NovaEvents/security/advisories/new).
+
 ## Questions
 
 Open an issue or leave a comment on the relevant issue thread. Don't open a PR without prior discussion for anything beyond a small, clearly scoped bug fix.
