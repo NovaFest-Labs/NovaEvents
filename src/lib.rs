@@ -855,6 +855,10 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        env.events().publish(
+            (String::from_str(&env, "EventEnded"), event_id),
+            organizer,
+        );
         Ok(())
     }
 
@@ -890,6 +894,10 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        env.events().publish(
+            (String::from_str(&env, "EventCancelled"), event_id),
+            organizer,
+        );
         Ok(())
     }
 
@@ -969,6 +977,10 @@ impl NovaEventsContract {
             &owner,
             &amount,
         );
+        env.events().publish(
+            (String::from_str(&env, "TicketRefundClaimed"), event_id, ticket_id),
+            (owner, amount),
+        );
         Ok(amount)
     }
 
@@ -1034,6 +1046,10 @@ impl NovaEventsContract {
             &env.current_contract_address(),
             &sponsor,
             &amount,
+        );
+        env.events().publish(
+            (String::from_str(&env, "SponsorshipRefundClaimed"), event_id),
+            (sponsor, amount),
         );
         Ok(amount)
     }
