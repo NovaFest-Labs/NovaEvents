@@ -546,7 +546,10 @@ fn test_redeem_ticket_rejected_on_cancelled_event() {
 }
 
 #[test]
-fn test_redeem_ticket_rejected_on_ended_event() {
+fn test_redeem_ticket_succeeds_on_ended_event() {
+    // end_event only blocks further ticket purchases and sponsorships, not
+    // check-in: organizers close sales at or before doors open, so walk-in
+    // redemption must still work for tickets sold before the event ended.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -560,10 +563,9 @@ fn test_redeem_ticket_rejected_on_ended_event() {
     let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
     client.end_event(&organizer, &event_id);
 
-    let result = client.try_redeem_ticket(&organizer, &event_id, &ticket_id);
-    assert_eq!(result, Err(Ok(Error::EventNotActive)));
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
 
-    assert!(!client.get_ticket(&event_id, &ticket_id).redeemed);
+    assert!(client.get_ticket(&event_id, &ticket_id).redeemed);
 }
 
 #[test]

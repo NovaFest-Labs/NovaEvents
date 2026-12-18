@@ -1006,9 +1006,11 @@ impl NovaEventsContract {
     ///
     /// Errors:
     /// - `ContractPaused`, `NotInitialized` (if event missing/other storage issues),
-    /// - `EventNotFound`, `Unauthorized`, `EventNotActive` (event is `Cancelled`
-    ///   or `Ended` — a cancelled event's tickets were already refunded, and an
-    ///   ended one is past check-in), `TicketNotFound`, `AlreadyRedeemed`.
+    /// - `EventNotFound`, `Unauthorized`, `EventNotActive` (event is
+    ///   `Cancelled` — its tickets were already refunded, not attended;
+    ///   `Active` and `Ended` both allow check-in, since closing ticket
+    ///   sales must not also close the door), `TicketNotFound`,
+    ///   `AlreadyRedeemed`.
     pub fn redeem_ticket(
         env: Env,
         organizer: Address,
@@ -1026,7 +1028,7 @@ impl NovaEventsContract {
         if event.organizer != organizer {
             return Err(Error::Unauthorized);
         }
-        if event.status != EventStatus::Active {
+        if event.status == EventStatus::Cancelled {
             return Err(Error::EventNotActive);
         }
 
