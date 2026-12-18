@@ -158,6 +158,10 @@ function tierInputsToScVal(tiers: TierInput[]): xdr.ScVal {
   return xdr.ScVal.scvVec(tiers.map(tierInputToScVal));
 }
 
+function eventStatusToScVal(status: EventStatus): xdr.ScVal {
+  return xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(status)]);
+}
+
 function scValToEvent(val: xdr.ScVal): NovaEvent {
   const native = scValToNative(val) as Record<string, unknown>;
   return {
@@ -725,6 +729,19 @@ export class NovaEventsClient {
     await this.invoke(op, opts);
   }
 
+  /**
+   * Keeps an event's storage alive by bumping its TTL. Callable by anyone —
+   * unlike the other write methods above, this one requires no particular
+   * caller identity, so `opts.signer` only needs to fund the transaction fee.
+   */
+  async bump_event_ttl(event_id: number, opts: SignerOptions): Promise<void> {
+    const op = this.contract.call(
+      "bump_event_ttl",
+      nativeToScVal(event_id, { type: "u32" })
+    );
+    await this.invoke(op, opts);
+  }
+
   // ─── Read-only queries ─────────────────────────────────────────────────────
 
   /** Fetch full event details by ID. */
@@ -746,6 +763,20 @@ export class NovaEventsClient {
     const result = await this.query(op);
     const vec = result.vec() ?? [];
     return vec.map(scValToTicketTier);
+  }
+
+  /** Returns the number of tickets still available for a tier. */
+  async get_tier_availability(
+    event_id: number,
+    tier_index: number
+  ): Promise<number> {
+    const op = this.contract.call(
+      "get_tier_availability",
+      nativeToScVal(event_id, { type: "u32" }),
+      nativeToScVal(tier_index, { type: "u32" })
+    );
+    const result = await this.query(op);
+    return scValToNative(result) as number;
   }
 
   /** Fetch a specific ticket by event ID and ticket ID. */
@@ -775,6 +806,23 @@ export class NovaEventsClient {
     const op = this.contract.call(
       "get_events_by_organizer",
       addressToScVal(organizer)
+    );
+    const result = await this.query(op);
+    return scValToNative(result) as number[];
+  }
+
+  /**
+   * Returns the subset of `organizer`'s events currently in `status`
+   * (empty if none match).
+   */
+  async get_organizer_events_by_status(
+    organizer: string,
+    status: EventStatus
+  ): Promise<number[]> {
+    const op = this.contract.call(
+      "get_organizer_events_by_status",
+      addressToScVal(organizer),
+      eventStatusToScVal(status)
     );
     const result = await this.query(op);
     return scValToNative(result) as number[];
