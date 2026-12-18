@@ -410,6 +410,7 @@ fn transfer_ticket_ownership(
     env.storage()
         .persistent()
         .set(&DataKey::Ticket(event_id, ticket_id), ticket);
+    bump_ttl(env, &DataKey::Ticket(event_id, ticket_id));
     Ok(())
 }
 
@@ -932,6 +933,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Tiers(event_id), &updated);
+        bump_ttl(&env, &DataKey::Tiers(event_id));
         env.storage()
             .persistent()
             .set(&buyer_count_key, &new_buyer_count);
@@ -963,6 +965,7 @@ impl NovaEventsContract {
                     redeemed: false,
                 },
             );
+            bump_ttl(&env, &DataKey::Ticket(event_id, ticket_id));
             ticket_ids.push_back(ticket_id);
         }
 
@@ -1465,6 +1468,7 @@ impl NovaEventsContract {
                 env.storage()
                     .persistent()
                     .set(&DataKey::Royalties(event_id), &royalties);
+                bump_ttl(&env, &DataKey::Royalties(event_id));
             }
 
             let token_addr: Address = env
@@ -1544,11 +1548,13 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Sponsorships(event_id), &sponsorships);
+        bump_ttl(&env, &DataKey::Sponsorships(event_id));
 
         event.balance += amount;
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
 
         TokenClient::new(&env, &token_addr).transfer(
             &sponsor,
