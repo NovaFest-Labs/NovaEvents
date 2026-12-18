@@ -546,7 +546,10 @@ fn test_redeem_ticket_rejected_on_cancelled_event() {
 }
 
 #[test]
-fn test_redeem_ticket_rejected_on_ended_event() {
+fn test_redeem_ticket_succeeds_on_ended_event() {
+    // end_event only blocks further ticket purchases and sponsorships, not
+    // check-in: organizers close sales at or before doors open, so walk-in
+    // redemption must still work for tickets sold before the event ended.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -560,10 +563,9 @@ fn test_redeem_ticket_rejected_on_ended_event() {
     let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
     client.end_event(&organizer, &event_id);
 
-    let result = client.try_redeem_ticket(&organizer, &event_id, &ticket_id);
-    assert_eq!(result, Err(Ok(Error::EventNotActive)));
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
 
-    assert!(!client.get_ticket(&event_id, &ticket_id).redeemed);
+    assert!(client.get_ticket(&event_id, &ticket_id).redeemed);
 }
 
 #[test]
@@ -2391,6 +2393,62 @@ fn test_pause_unpause_access_control() {
         ]
     );
     assert!(!client.is_paused());
+}
+
+#[test]
+fn test_pause_event_access_control() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let impostor = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    assert!(!client.is_event_paused(&event_id));
+
+    // A stranger cannot pause another organizer's event.
+    let res = client.try_pause_event(&impostor, &event_id);
+    assert_eq!(res, Err(Ok(Error::Unauthorized)));
+    assert!(!client.is_event_paused(&event_id));
+
+    client.pause_event(&organizer, &event_id);
+    assert!(client.is_event_paused(&event_id));
+
+    let res = client.try_unpause_event(&impostor, &event_id);
+    assert_eq!(res, Err(Ok(Error::Unauthorized)));
+    assert!(client.is_event_paused(&event_id));
+
+    client.unpause_event(&organizer, &event_id);
+    assert!(!client.is_event_paused(&event_id));
+}
+
+#[test]
+fn test_pause_event_blocks_only_that_event() {
+    // Pausing one event must not affect purchases, sponsorships, or resales
+    // on a second, unpaused event, unlike the contract-wide pause.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&sponsor, &100_000_000_i128);
+
+    let paused_event = create_test_event(&env, &client, &organizer);
+    let other_event = create_test_event(&env, &client, &organizer);
+    client.pause_event(&organizer, &paused_event);
+
+    let buy_res = client.try_buy_tickets(&buyer, &paused_event, &0, &1);
+    assert_eq!(buy_res, Err(Ok(Error::EventPaused)));
+    let sponsor_res = client.try_sponsor_event(&sponsor, &paused_event, &10_000_000_i128);
+    assert_eq!(sponsor_res, Err(Ok(Error::EventPaused)));
+
+    // The other, unpaused event is unaffected.
+    client.buy_tickets(&buyer, &other_event, &0, &1);
+    client.sponsor_event(&sponsor, &other_event, &10_000_000_i128);
 }
 
 #[test]
