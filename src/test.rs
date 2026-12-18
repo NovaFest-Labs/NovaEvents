@@ -3705,3 +3705,186 @@ fn test_set_resale_rules_extends_ttl() {
         assert_eq!(ttl, TTL_EXTEND_TO);
     });
 }
+
+#[test]
+fn test_buy_tickets_extends_tiers_and_ticket_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.buy_tickets(&buyer, &event_id, &0, &1);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let tiers_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Tiers(event_id))
+    });
+    assert!(tiers_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &1);
+    let new_ticket_id = ticket_ids.get(0).unwrap();
+
+    env.as_contract(&client.address, || {
+        let tiers_ttl_after = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Tiers(event_id));
+        assert_eq!(tiers_ttl_after, TTL_EXTEND_TO);
+
+        let ticket_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, new_ticket_id));
+        assert_eq!(ticket_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_sponsor_event_extends_event_and_sponsorships_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.sponsor_event(&sponsor, &event_id, &10_000_000_i128);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let (event_ttl_before, sponsorships_ttl_before) = env.as_contract(&client.address, || {
+        (
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Event(event_id)),
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Sponsorships(event_id)),
+        )
+    });
+    assert!(event_ttl_before < TTL_EXTEND_THRESHOLD);
+    assert!(sponsorships_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.sponsor_event(&sponsor, &event_id, &10_000_000_i128);
+
+    env.as_contract(&client.address, || {
+        let event_ttl_after = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id));
+        assert_eq!(event_ttl_after, TTL_EXTEND_TO);
+
+        let sponsorships_ttl_after = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Sponsorships(event_id));
+        assert_eq!(sponsorships_ttl_after, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_resell_ticket_extends_ticket_and_royalty_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let recipient_a = Address::generate(&env);
+    let recipient_b = Address::generate(&env);
+    token_admin.mint(&buyer, &50_000_000_i128);
+    token_admin.mint(&recipient_a, &50_000_000_i128);
+    token_admin.mint(&recipient_b, &50_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
+    client.resell_ticket(&buyer, &event_id, &ticket_id, &recipient_a, &20_000_000_i128);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let (ticket_ttl_before, royalties_ttl_before) = env.as_contract(&client.address, || {
+        (
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Ticket(event_id, ticket_id)),
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Royalties(event_id)),
+        )
+    });
+    assert!(ticket_ttl_before < TTL_EXTEND_THRESHOLD);
+    assert!(royalties_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.resell_ticket(&recipient_a, &event_id, &ticket_id, &recipient_b, &20_000_000_i128);
+
+    env.as_contract(&client.address, || {
+        let ticket_ttl_after = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ticket_ttl_after, TTL_EXTEND_TO);
+
+        let royalties_ttl_after = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Royalties(event_id));
+        assert_eq!(royalties_ttl_after, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_transfer_ticket_extends_ticket_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    token_admin.mint(&buyer, &50_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let ticket_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id))
+    });
+    assert!(ticket_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.transfer_ticket(&buyer, &event_id, &ticket_id, &recipient);
+
+    let ticket_ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id))
+    });
+    assert_eq!(ticket_ttl_after, TTL_EXTEND_TO);
+}
