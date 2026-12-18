@@ -2554,6 +2554,80 @@ fn test_get_organizer_events_by_status_empty_for_unmatched_status() {
     assert_eq!(cancelled_only.len(), 0);
 }
 
+// ─── pagination tests (issue #146) ───────────────────────────────────────────
+
+#[test]
+fn test_get_events_by_org_paged_returns_a_middle_page() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    let ids: std::vec::Vec<u32> = (0..5)
+        .map(|_| create_test_event(&env, &client, &organizer))
+        .collect();
+
+    let page = client.get_events_by_org_paged(&organizer, &1, &2);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.get(0).unwrap(), ids[1]);
+    assert_eq!(page.get(1).unwrap(), ids[2]);
+}
+
+#[test]
+fn test_get_events_by_org_paged_offset_past_end_is_empty() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    create_test_event(&env, &client, &organizer);
+
+    let page = client.get_events_by_org_paged(&organizer, &50, &10);
+    assert_eq!(page.len(), 0);
+}
+
+#[test]
+fn test_get_events_by_org_paged_limit_is_clamped_to_max_page_limit() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    for _ in 0..3 {
+        create_test_event(&env, &client, &organizer);
+    }
+
+    // Requesting far more than MAX_PAGE_LIMIT must not return more than
+    // what actually exists (3), and must not error.
+    let page = client.get_events_by_org_paged(&organizer, &0, &(MAX_PAGE_LIMIT * 10));
+    assert_eq!(page.len(), 3);
+}
+
+#[test]
+fn test_get_org_events_by_status_paged_filters_and_pages() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    let active_ids: std::vec::Vec<u32> = (0..3)
+        .map(|_| create_test_event(&env, &client, &organizer))
+        .collect();
+    let ended_id = create_test_event(&env, &client, &organizer);
+    client.end_event(&organizer, &ended_id);
+
+    let page = client.get_org_events_by_status_paged(
+        &organizer,
+        &EventStatus::Active,
+        &1,
+        &1,
+    );
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), active_ids[1]);
+}
+
 // ─── cancel_event tests (issue #24) ──────────────────────────────────────────
 
 #[test]
