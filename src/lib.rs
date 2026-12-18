@@ -460,7 +460,9 @@ fn claim_ticket_refund_inner(
         .ok_or(Error::NotInitialized)?;
 
     env.storage().persistent().set(&refunded_key, &true);
+    bump_ttl(env, &refunded_key);
     bump_refunded_total(env, event_id, amount);
+    bump_ttl(env, &DataKey::RefundedTotal(event_id));
     event.balance -= amount;
     env.storage()
         .persistent()
@@ -1038,6 +1040,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+        bump_ttl(&env, &DataKey::Ticket(event_id, ticket_id));
         env.events().publish(
             (String::from_str(&env, "TicketRedeemed"), (event_id, ticket_id)),
             organizer,
@@ -1218,7 +1221,9 @@ impl NovaEventsContract {
             .ok_or(Error::NotInitialized)?;
 
         env.storage().persistent().set(&refunded_key, &true);
+        bump_ttl(&env, &refunded_key);
         bump_refunded_total(&env, event_id, amount);
+        bump_ttl(&env, &DataKey::RefundedTotal(event_id));
         event.balance -= amount;
         env.storage()
             .persistent()
@@ -1324,6 +1329,7 @@ impl NovaEventsContract {
                 royalty_bps,
             },
         );
+        bump_ttl(&env, &DataKey::ResaleRules(event_id));
 
         #[allow(deprecated)]
         env.events().publish(

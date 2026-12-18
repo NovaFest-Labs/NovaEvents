@@ -3585,3 +3585,123 @@ fn test_bump_event_ttl_rejects_unknown_event() {
     let result = client.try_bump_event_ttl(&999_u32);
     assert_eq!(result, Err(Ok(Error::EventNotFound)));
 }
+
+#[test]
+fn test_redeem_ticket_extends_ticket_ttl() {
+    // redeem_ticket used to never call bump_ttl on the ticket it just marked
+    // redeemed, so a checked-in ticket could still expire like it was never
+    // touched.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
+    // claim_ticket_refund wrote DataKey::TicketRefunded and
+    // DataKey::RefundedTotal without ever extending their TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    client.cancel_event(&organizer, &event_id);
+
+    client.claim_ticket_refund(&buyer, &event_id, &ticket_id);
+
+    env.as_contract(&client.address, || {
+        let refunded_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::TicketRefunded(event_id, ticket_id));
+        assert_eq!(refunded_ttl, TTL_EXTEND_TO);
+
+        let total_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::RefundedTotal(event_id));
+        assert_eq!(total_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_claim_sponsorship_refund_extends_ttl_of_its_keys() {
+    // claim_sponsorship_refund wrote DataKey::SponsorRefunded and
+    // DataKey::RefundedTotal without ever extending their TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &1_000_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.sponsor_event(&sponsor, &event_id, &200_000_000_i128);
+    client.cancel_event(&organizer, &event_id);
+
+    client.claim_sponsorship_refund(&sponsor, &event_id);
+
+    env.as_contract(&client.address, || {
+        let refunded_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::SponsorRefunded(event_id, sponsor));
+        assert_eq!(refunded_ttl, TTL_EXTEND_TO);
+
+        let total_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::RefundedTotal(event_id));
+        assert_eq!(total_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_set_resale_rules_extends_ttl() {
+    // set_resale_rules wrote DataKey::ResaleRules without ever extending its
+    // TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::ResaleRules(event_id));
+        assert_eq!(ttl, TTL_EXTEND_TO);
+    });
+}
