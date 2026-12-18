@@ -46,3 +46,14 @@ We ask that you give us a reasonable window to address the issue before any publ
 The primary scope for this policy is the Soroban smart contract in `src/`. The TypeScript SDK in `sdk/` and the shell scripts in `scripts/` are out of scope for bounties but we still welcome reports.
 
 Findings in third-party dependencies (Soroban SDK, Stellar CLI) should be reported upstream to those projects.
+
+## Checks-Effects-Interactions Audit
+
+Soroban's execution model does not give an external `TokenClient` call the kind of arbitrary reentrant callback into *this* contract that Solidity's `call`/fallback mechanism does — there is no way for the token contract invoked below to call back into `NovaEventsContract` mid-call and observe or mutate state before our own write lands. That said, the contract still follows checks-effects-interactions as a matter of discipline (defense in depth, and so a future token implementation or SDK change can't silently break the invariant). The four functions that move USDC via `TokenClient` all write their persistent-storage state *before* the token transfer:
+
+- **`buy_tickets`** (`src/lib.rs`): writes the updated `Tiers` (new `tickets_sold`), the buyer's `TierBuyerCount`, the event's `balance`, the `TicketCounter`, and every new `Ticket` record — all via `env.storage().persistent().set(...)` — before the single `TokenClient::transfer` call that pulls USDC from the buyer.
+- **`payout`** (`src/lib.rs`): deducts `amount` from `event.balance` and appends to `Payouts`, persisting both, before the `TokenClient::transfer` that disburses funds to `recipient`.
+- **`resell_ticket`** (`src/lib.rs`): reassigns ticket ownership via `transfer_ticket_ownership` and records the royalty in `Royalties` before either `TokenClient::transfer` call (seller proceeds, then organizer royalty).
+- **The refund-claim functions** (`claim_ticket_refund_inner`, `claim_sponsorship_refund`, `src/lib.rs`): set the `TicketRefunded`/`SponsorRefunded` flag, bump `RefundedTotal`, and deduct `event.balance` before the `TokenClient::transfer` that pays out the refund.
+
+Existing tests already assert this ordering is correct in practice, by calling a read-only getter in a separate contract invocation right after the state-changing call returns (not relying on transaction atomicity to hide a bad intermediate state): `test_buy_ticket` checks `get_tiers(...).tickets_sold` after `buy_ticket`; the sponsorship/payout tests check `get_balance(...)` after `sponsor_event`/`payout`; the resale tests check `get_ticket(...).owner` after `resell_ticket`; and the refund tests check `is_ticket_refunded`/`is_sponsor_refunded` after a claim. No gap was found, so no new regression test was added for this audit — the deliverable here is this documented review.

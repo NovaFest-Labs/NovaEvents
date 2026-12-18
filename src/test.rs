@@ -546,7 +546,10 @@ fn test_redeem_ticket_rejected_on_cancelled_event() {
 }
 
 #[test]
-fn test_redeem_ticket_rejected_on_ended_event() {
+fn test_redeem_ticket_succeeds_on_ended_event() {
+    // end_event only blocks further ticket purchases and sponsorships, not
+    // check-in: organizers close sales at or before doors open, so walk-in
+    // redemption must still work for tickets sold before the event ended.
     let env = Env::default();
     env.mock_all_auths();
 
@@ -560,10 +563,9 @@ fn test_redeem_ticket_rejected_on_ended_event() {
     let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
     client.end_event(&organizer, &event_id);
 
-    let result = client.try_redeem_ticket(&organizer, &event_id, &ticket_id);
-    assert_eq!(result, Err(Ok(Error::EventNotActive)));
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
 
-    assert!(!client.get_ticket(&event_id, &ticket_id).redeemed);
+    assert!(client.get_ticket(&event_id, &ticket_id).redeemed);
 }
 
 #[test]
@@ -2394,6 +2396,62 @@ fn test_pause_unpause_access_control() {
 }
 
 #[test]
+fn test_pause_event_access_control() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let impostor = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    assert!(!client.is_event_paused(&event_id));
+
+    // A stranger cannot pause another organizer's event.
+    let res = client.try_pause_event(&impostor, &event_id);
+    assert_eq!(res, Err(Ok(Error::Unauthorized)));
+    assert!(!client.is_event_paused(&event_id));
+
+    client.pause_event(&organizer, &event_id);
+    assert!(client.is_event_paused(&event_id));
+
+    let res = client.try_unpause_event(&impostor, &event_id);
+    assert_eq!(res, Err(Ok(Error::Unauthorized)));
+    assert!(client.is_event_paused(&event_id));
+
+    client.unpause_event(&organizer, &event_id);
+    assert!(!client.is_event_paused(&event_id));
+}
+
+#[test]
+fn test_pause_event_blocks_only_that_event() {
+    // Pausing one event must not affect purchases, sponsorships, or resales
+    // on a second, unpaused event, unlike the contract-wide pause.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&sponsor, &100_000_000_i128);
+
+    let paused_event = create_test_event(&env, &client, &organizer);
+    let other_event = create_test_event(&env, &client, &organizer);
+    client.pause_event(&organizer, &paused_event);
+
+    let buy_res = client.try_buy_tickets(&buyer, &paused_event, &0, &1);
+    assert_eq!(buy_res, Err(Ok(Error::EventPaused)));
+    let sponsor_res = client.try_sponsor_event(&sponsor, &paused_event, &10_000_000_i128);
+    assert_eq!(sponsor_res, Err(Ok(Error::EventPaused)));
+
+    // The other, unpaused event is unaffected.
+    client.buy_tickets(&buyer, &other_event, &0, &1);
+    client.sponsor_event(&sponsor, &other_event, &10_000_000_i128);
+}
+
+#[test]
 fn test_paused_contract_rejects_state_changing_calls_and_unpause_restores() {
     let env = Env::default();
     env.mock_all_auths();
@@ -3665,6 +3723,10 @@ fn test_end_event_extends_ttl() {
     // end_event used to update the event's status without calling
     // bump_ttl, so an event ended long after creation could have its TTL
     // run out even though it was just written to.
+fn test_redeem_ticket_extends_ticket_ttl() {
+    // redeem_ticket used to never call bump_ttl on the ticket it just marked
+    // redeemed, so a checked-in ticket could still expire like it was never
+    // touched.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3698,6 +3760,28 @@ fn test_end_event_extends_ttl() {
 fn test_cancel_event_extends_ttl() {
     // Same TTL gap as end_event: cancel_event wrote the new status without
     // extending the event's TTL.
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
+    // claim_ticket_refund wrote DataKey::TicketRefunded and
+    // DataKey::RefundedTotal without ever extending their TTL.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3731,6 +3815,69 @@ fn test_cancel_event_extends_ttl() {
 fn test_update_event_details_extends_ttl() {
     // update_event_details wrote the event back to storage without
     // extending its TTL.
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    client.cancel_event(&organizer, &event_id);
+
+    client.claim_ticket_refund(&buyer, &event_id, &ticket_id);
+
+    env.as_contract(&client.address, || {
+        let refunded_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::TicketRefunded(event_id, ticket_id));
+        assert_eq!(refunded_ttl, TTL_EXTEND_TO);
+
+        let total_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::RefundedTotal(event_id));
+        assert_eq!(total_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_claim_sponsorship_refund_extends_ttl_of_its_keys() {
+    // claim_sponsorship_refund wrote DataKey::SponsorRefunded and
+    // DataKey::RefundedTotal without ever extending their TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &1_000_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.sponsor_event(&sponsor, &event_id, &200_000_000_i128);
+    client.cancel_event(&organizer, &event_id);
+
+    client.claim_sponsorship_refund(&sponsor, &event_id);
+
+    env.as_contract(&client.address, || {
+        let refunded_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::SponsorRefunded(event_id, sponsor));
+        assert_eq!(refunded_ttl, TTL_EXTEND_TO);
+
+        let total_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::RefundedTotal(event_id));
+        assert_eq!(total_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_set_resale_rules_extends_ttl() {
+    // set_resale_rules wrote DataKey::ResaleRules without ever extending its
+    // TTL.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3765,4 +3912,13 @@ fn test_update_event_details_extends_ttl() {
             .get_ttl(&DataKey::Event(event_id))
     });
     assert_eq!(ttl_after, TTL_EXTEND_TO);
+    client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::ResaleRules(event_id));
+        assert_eq!(ttl, TTL_EXTEND_TO);
+    });
 }
