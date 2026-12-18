@@ -1,11 +1,17 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token::Client as TokenClient, Address,
-    Env, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contractmeta, contracttype,
+    token::Client as TokenClient, Address, Env, String, Symbol, Vec,
 };
 
 const CONTRACT_VERSION: &str = "1.1.0";
+
+contractmeta!(
+    key = "Description",
+    val = "NovaEvents: on-chain event ticketing, sponsorships, and payouts."
+);
+contractmeta!(key = "Version", val = "1.1.0");
 
 /// Maximum number of ticket tiers allowed per event.
 const MAX_TIERS: u32 = 20;
@@ -26,6 +32,10 @@ const MAX_ROYALTIES: u32 = 800;
 /// Maximum number of events a single organizer may create, bounding the cost of
 /// get_events_by_organizer, which scans the full list.
 const MAX_EVENTS_PER_ORGANIZER: u32 = 1_000;
+
+/// Maximum page size accepted by the `_paginated` getters below, regardless
+/// of what a caller requests.
+const MAX_PAGE_LIMIT: u32 = 100;
 
 /// Maximum event name length (bytes) accepted by create/update details.
 const MAX_NAME_LEN: u32 = 100;
@@ -57,6 +67,23 @@ where
     env.storage()
         .persistent()
         .extend_ttl(key, TTL_EXTEND_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Returns the `[offset, offset + limit)` slice of `items`, clamping `limit`
+/// to `MAX_PAGE_LIMIT` and returning an empty `Vec` for an out-of-range
+/// `offset` instead of erroring.
+fn paginate(env: &Env, items: &Vec<u32>, offset: u32, limit: u32) -> Vec<u32> {
+    let limit = limit.min(MAX_PAGE_LIMIT);
+    let len = items.len();
+    let mut page = Vec::new(env);
+    if offset >= len {
+        return page;
+    }
+    let end = offset.saturating_add(limit).min(len);
+    for i in offset..end {
+        page.push_back(items.get(i).unwrap());
+    }
+    page
 }
 
 // ─── Error enum ───────────────────────────────────────────────────────────────
@@ -898,6 +925,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
 
         #[allow(deprecated)]
         env.events()
@@ -1154,6 +1182,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
         env.events().publish(
             (String::from_str(&env, "EventEnded"), event_id),
             organizer,
@@ -1193,6 +1222,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
         env.events().publish(
             (String::from_str(&env, "EventCancelled"), event_id),
             organizer,
@@ -1946,6 +1976,50 @@ impl NovaEventsContract {
             }
         }
         matching
+    }
+
+    /// Paginated form of `get_events_by_organizer`: returns up to `limit`
+    /// (capped at `MAX_PAGE_LIMIT`) event IDs starting at `offset`.
+    ///
+    /// Who may call:
+    /// - Publicly readable by any caller.
+    ///
+    /// Errors:
+    /// - Never errors; an `offset` past the end of the list returns an
+    ///   empty `Vec`.
+    pub fn get_events_by_org_paged(
+        env: Env,
+        organizer: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<u32> {
+        let event_ids: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OrganizerEvents(organizer))
+            .unwrap_or_else(|| Vec::new(&env));
+        paginate(&env, &event_ids, offset, limit)
+    }
+
+    /// Paginated form of `get_organizer_events_by_status`: returns up to
+    /// `limit` (capped at `MAX_PAGE_LIMIT`) matching event IDs starting at
+    /// `offset`.
+    ///
+    /// Who may call:
+    /// - Publicly readable by any caller.
+    ///
+    /// Errors:
+    /// - Never errors; an `offset` past the end of the matching list returns
+    ///   an empty `Vec`.
+    pub fn get_org_events_by_status_paged(
+        env: Env,
+        organizer: Address,
+        status: EventStatus,
+        offset: u32,
+        limit: u32,
+    ) -> Vec<u32> {
+        let matching = Self::get_organizer_events_by_status(env.clone(), organizer, status);
+        paginate(&env, &matching, offset, limit)
     }
 
     /// Returns the number of tickets sold for `event_id`.
