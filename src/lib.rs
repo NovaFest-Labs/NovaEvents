@@ -5,6 +5,8 @@ use soroban_sdk::{
     Env, String, Symbol, Vec,
 };
 
+const CONTRACT_VERSION: &str = "1.1.0";
+
 /// Maximum number of ticket tiers allowed per event.
 const MAX_TIERS: u32 = 20;
 
@@ -150,6 +152,8 @@ pub enum Error {
     VenueTooLong = 40,
     /// No admin transfer proposal is pending.
     NoPendingAdminProposal = 41,
+    /// The purchase would exceed the tier's per-buyer ticket limit.
+    MaxPerBuyerExceeded = 42,
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -164,6 +168,8 @@ pub struct TierInput {
     pub price: i128,
     /// Maximum number of tickets that can be sold for this tier.
     pub supply_cap: u32,
+    /// Maximum number of tickets one buyer may own for this tier.
+    pub max_per_buyer: Option<u32>,
 }
 
 /// Stored state for a ticket tier, extended with live sales count.
@@ -174,6 +180,18 @@ pub struct TicketTier {
     pub price: i128,
     pub supply_cap: u32,
     pub tickets_sold: u32,
+    pub max_per_buyer: Option<u32>,
+}
+
+/// Public limits used by the contract when accepting event configuration.
+#[contracttype]
+#[derive(Clone, PartialEq, Debug)]
+pub struct ContractLimits {
+    pub max_tiers: u32,
+    pub max_sponsorships: u32,
+    pub max_payouts: u32,
+    pub max_royalties: u32,
+    pub max_events_per_organizer: u32,
 }
 
 #[contracttype]
@@ -326,6 +344,8 @@ pub enum DataKey {
     Royalties(u32),
     /// Set once a cancelled event's ticket has been refunded, per (event ID, ticket ID).
     TicketRefunded(u32, u32),
+    /// Number of tickets owned by an address for an event tier.
+    TierBuyerCount(u32, u32, Address),
     /// Set once a sponsor has claimed their refund from a cancelled event.
     SponsorRefunded(u32, Address),
     /// Running total refunded for an event via claim_ticket_refund /
@@ -355,6 +375,109 @@ fn bump_refunded_total(env: &Env, event_id: u32, amount: i128) {
     env.storage().persistent().set(&key, &(current + amount));
 }
 
+fn increment_tier_buyer_count(
+    env: &Env,
+    event_id: u32,
+    tier_index: u32,
+    owner: &Address,
+) -> Result<(), Error> {
+    let key = DataKey::TierBuyerCount(event_id, tier_index, owner.clone());
+    let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
+    let updated = count.checked_add(1).ok_or(Error::MaxPerBuyerExceeded)?;
+    env.storage().persistent().set(&key, &updated);
+    Ok(())
+}
+
+fn decrement_tier_buyer_count(env: &Env, event_id: u32, ticket: &Ticket, owner: &Address) {
+    let key = DataKey::TierBuyerCount(event_id, ticket.tier_index, owner.clone());
+    let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
+    if count > 0 {
+        env.storage().persistent().set(&key, &(count - 1));
+    }
+}
+
+fn transfer_ticket_ownership(
+    env: &Env,
+    event_id: u32,
+    ticket_id: u32,
+    ticket: &mut Ticket,
+    to: &Address,
+) -> Result<(), Error> {
+    let from = ticket.owner.clone();
+    decrement_tier_buyer_count(env, event_id, ticket, &from);
+    increment_tier_buyer_count(env, event_id, ticket.tier_index, to)?;
+    ticket.owner = to.clone();
+    env.storage()
+        .persistent()
+        .set(&DataKey::Ticket(event_id, ticket_id), ticket);
+    Ok(())
+}
+
+fn claim_ticket_refund_inner(
+    env: &Env,
+    owner: &Address,
+    event_id: u32,
+    ticket_id: u32,
+) -> Result<i128, Error> {
+    let mut event: Event = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Event(event_id))
+        .ok_or(Error::EventNotFound)?;
+    if event.status != EventStatus::Cancelled {
+        return Err(Error::EventNotCancelled);
+    }
+
+    let ticket: Ticket = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Ticket(event_id, ticket_id))
+        .ok_or(Error::TicketNotFound)?;
+    if ticket.owner != *owner {
+        return Err(Error::NotOwner);
+    }
+    if ticket.redeemed {
+        return Err(Error::AlreadyRedeemed);
+    }
+    let refunded_key = DataKey::TicketRefunded(event_id, ticket_id);
+    if env.storage().persistent().has(&refunded_key) {
+        return Err(Error::AlreadyRefunded);
+    }
+
+    let tiers: Vec<TicketTier> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Tiers(event_id))
+        .ok_or(Error::TiersNotFound)?;
+    let amount = tiers
+        .get(ticket.tier_index)
+        .expect("ticket tier index must exist")
+        .price;
+    let token_addr: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Token)
+        .ok_or(Error::NotInitialized)?;
+
+    env.storage().persistent().set(&refunded_key, &true);
+    bump_refunded_total(env, event_id, amount);
+    event.balance -= amount;
+    env.storage()
+        .persistent()
+        .set(&DataKey::Event(event_id), &event);
+
+    TokenClient::new(env, &token_addr).transfer(&env.current_contract_address(), owner, &amount);
+    env.events().publish(
+        (
+            String::from_str(env, "TicketRefundClaimed"),
+            event_id,
+            ticket_id,
+        ),
+        (owner.clone(), amount),
+    );
+    Ok(amount)
+}
+
 // ─── Contract ─────────────────────────────────────────────────────────────────
 
 #[contract]
@@ -362,6 +485,22 @@ pub struct NovaEventsContract;
 
 #[contractimpl]
 impl NovaEventsContract {
+    /// Returns the contract's semantic version as a publicly readable string.
+    pub fn get_contract_version(env: Env) -> String {
+        String::from_str(&env, CONTRACT_VERSION)
+    }
+
+    /// Returns the contract's hardcoded public input bounds.
+    pub fn get_limits(_env: Env) -> ContractLimits {
+        ContractLimits {
+            max_tiers: MAX_TIERS,
+            max_sponsorships: MAX_SPONSORSHIPS,
+            max_payouts: MAX_PAYOUTS,
+            max_royalties: MAX_ROYALTIES,
+            max_events_per_organizer: MAX_EVENTS_PER_ORGANIZER,
+        }
+    }
+
     /// One-time setup: authorize an admin and record the USDC token contract address.
     ///
     /// What it does:
@@ -573,6 +712,7 @@ impl NovaEventsContract {
                 price: t.price,
                 supply_cap: t.supply_cap,
                 tickets_sold: 0,
+                max_per_buyer: t.max_per_buyer,
             });
         }
         env.storage()
@@ -744,6 +884,22 @@ impl NovaEventsContract {
             return Err(Error::TierSoldOut);
         }
 
+        let buyer_count_key = DataKey::TierBuyerCount(event_id, tier_index, buyer.clone());
+        let buyer_count: u32 = env
+            .storage()
+            .persistent()
+            .get(&buyer_count_key)
+            .unwrap_or(0);
+        let new_buyer_count = buyer_count
+            .checked_add(quantity)
+            .ok_or(Error::MaxPerBuyerExceeded)?;
+        if tier
+            .max_per_buyer
+            .is_some_and(|max_per_buyer| new_buyer_count > max_per_buyer)
+        {
+            return Err(Error::MaxPerBuyerExceeded);
+        }
+
         let total_price = tier
             .price
             .checked_mul(quantity as i128)
@@ -765,6 +921,7 @@ impl NovaEventsContract {
                     supply_cap: t.supply_cap,
                     // new_sold was already validated above via checked_add.
                     tickets_sold: new_sold,
+                    max_per_buyer: t.max_per_buyer,
                 });
             } else {
                 updated.push_back(t);
@@ -773,6 +930,9 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Tiers(event_id), &updated);
+        env.storage()
+            .persistent()
+            .set(&buyer_count_key, &new_buyer_count);
 
         event.balance += total_price;
         env.storage()
@@ -978,63 +1138,32 @@ impl NovaEventsContract {
         require_not_paused(&env)?;
         owner.require_auth();
 
-        let mut event: Event = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Event(event_id))
-            .ok_or(Error::EventNotFound)?;
-        if event.status != EventStatus::Cancelled {
-            return Err(Error::EventNotCancelled);
-        }
+        claim_ticket_refund_inner(&env, &owner, event_id, ticket_id)
+    }
 
-        let ticket: Ticket = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Ticket(event_id, ticket_id))
-            .ok_or(Error::TicketNotFound)?;
-        if ticket.owner != owner {
-            return Err(Error::NotOwner);
-        }
-        if ticket.redeemed {
-            return Err(Error::AlreadyRedeemed);
-        }
-        let refunded_key = DataKey::TicketRefunded(event_id, ticket_id);
-        if env.storage().persistent().has(&refunded_key) {
-            return Err(Error::AlreadyRefunded);
-        }
+    /// Refunds a batch of tickets owned by `owner` for a cancelled event.
+    ///
+    /// Fails the entire call if any ticket cannot be refunded; transaction
+    /// atomicity ensures earlier refunds in the batch are rolled back.
+    /// An empty list returns zero.
+    pub fn batch_claim_ticket_refunds(
+        env: Env,
+        owner: Address,
+        event_id: u32,
+        ticket_ids: Vec<u32>,
+    ) -> Result<i128, Error> {
+        require_not_paused(&env)?;
+        owner.require_auth();
 
-        let tiers: Vec<TicketTier> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Tiers(event_id))
-            .ok_or(Error::TiersNotFound)?;
-        let amount = tiers
-            .get(ticket.tier_index)
-            .expect("ticket tier index must exist")
-            .price;
-        let token_addr: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Token)
-            .ok_or(Error::NotInitialized)?;
-
-        env.storage().persistent().set(&refunded_key, &true);
-        bump_refunded_total(&env, event_id, amount);
-        event.balance -= amount;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Event(event_id), &event);
-
-        TokenClient::new(&env, &token_addr).transfer(
-            &env.current_contract_address(),
-            &owner,
-            &amount,
-        );
-        env.events().publish(
-            (String::from_str(&env, "TicketRefundClaimed"), event_id, ticket_id),
-            (owner, amount),
-        );
-        Ok(amount)
+        let mut total_refunded = 0_i128;
+        for i in 0..ticket_ids.len() {
+            let ticket_id = ticket_ids.get(i).unwrap();
+            let amount = claim_ticket_refund_inner(&env, &owner, event_id, ticket_id)?;
+            total_refunded = total_refunded
+                .checked_add(amount)
+                .ok_or(Error::InvalidAmount)?;
+        }
+        Ok(total_refunded)
     }
 
     /// Sponsor of a `Cancelled` event withdraws everything they contributed,
@@ -1290,10 +1419,7 @@ impl NovaEventsContract {
             }
 
             if price == 0 {
-                ticket.owner = to.clone();
-                env.storage()
-                    .persistent()
-                    .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+                transfer_ticket_ownership(&env, event_id, ticket_id, &mut ticket, &to)?;
                 #[allow(deprecated)]
                 env.events().publish(
                     (Symbol::new(&env, "ticket_transferred"),),
@@ -1313,10 +1439,7 @@ impl NovaEventsContract {
             let seller_amount = price - royalty;
 
             // Effects: update ownership before external calls.
-            ticket.owner = to.clone();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+            transfer_ticket_ownership(&env, event_id, ticket_id, &mut ticket, &to)?;
 
             // Record the royalty on-chain so it is queryable and visible in
             // get_event_summary, even though it never touches event.balance.
@@ -1359,10 +1482,7 @@ impl NovaEventsContract {
                 (event_id, ticket_id, from.clone(), to.clone(), price, royalty),
             );
         } else {
-            ticket.owner = to.clone();
-            env.storage()
-                .persistent()
-                .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
+            transfer_ticket_ownership(&env, event_id, ticket_id, &mut ticket, &to)?;
             #[allow(deprecated)]
             env.events().publish(
                 (Symbol::new(&env, "ticket_transferred"),),
