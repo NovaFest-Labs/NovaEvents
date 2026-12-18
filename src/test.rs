@@ -3585,3 +3585,110 @@ fn test_bump_event_ttl_rejects_unknown_event() {
     let result = client.try_bump_event_ttl(&999_u32);
     assert_eq!(result, Err(Ok(Error::EventNotFound)));
 }
+
+#[test]
+fn test_end_event_extends_ttl() {
+    // end_event used to update the event's status without calling
+    // bump_ttl, so an event ended long after creation could have its TTL
+    // run out even though it was just written to.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.end_event(&organizer, &event_id);
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_cancel_event_extends_ttl() {
+    // Same TTL gap as end_event: cancel_event wrote the new status without
+    // extending the event's TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.cancel_event(&organizer, &event_id);
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_update_event_details_extends_ttl() {
+    // update_event_details wrote the event back to storage without
+    // extending its TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.update_event_details(
+        &organizer,
+        &event_id,
+        &String::from_str(&env, "Stellar Summit 2026"),
+        &String::from_str(&env, "Updated description"),
+        &String::from_str(&env, "New York"),
+        &1_800_000_000_u64,
+    );
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
+}

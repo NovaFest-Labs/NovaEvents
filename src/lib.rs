@@ -1,11 +1,17 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token::Client as TokenClient, Address,
-    Env, String, Symbol, Vec,
+    contract, contracterror, contractimpl, contractmeta, contracttype,
+    token::Client as TokenClient, Address, Env, String, Symbol, Vec,
 };
 
 const CONTRACT_VERSION: &str = "1.1.0";
+
+contractmeta!(
+    key = "Description",
+    val = "NovaEvents: on-chain event ticketing, sponsorships, and payouts."
+);
+contractmeta!(key = "Version", val = "1.1.0");
 
 /// Maximum number of ticket tiers allowed per event.
 const MAX_TIERS: u32 = 20;
@@ -820,6 +826,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
 
         #[allow(deprecated)]
         env.events()
@@ -1068,6 +1075,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
         env.events().publish(
             (String::from_str(&env, "EventEnded"), event_id),
             organizer,
@@ -1107,6 +1115,7 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
+        bump_ttl(&env, &DataKey::Event(event_id));
         env.events().publish(
             (String::from_str(&env, "EventCancelled"), event_id),
             organizer,
