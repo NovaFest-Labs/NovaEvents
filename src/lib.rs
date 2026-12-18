@@ -154,6 +154,9 @@ pub enum Error {
     NoPendingAdminProposal = 41,
     /// The purchase would exceed the tier's per-buyer ticket limit.
     MaxPerBuyerExceeded = 42,
+    /// This specific event is paused by its organizer, independent of the
+    /// contract-wide pause.
+    EventPaused = 43,
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -353,6 +356,9 @@ pub enum DataKey {
     RefundedTotal(u32),
     /// Proposed new admin address for the two-step admin transfer flow.
     ProposedAdmin,
+    /// Whether a specific event is paused by its organizer, independent of
+    /// the contract-wide `Paused` flag.
+    EventPaused(u32),
 }
 
 fn require_not_paused(env: &Env) -> Result<(), Error> {
@@ -363,6 +369,20 @@ fn require_not_paused(env: &Env) -> Result<(), Error> {
         .unwrap_or(false)
     {
         return Err(Error::ContractPaused);
+    }
+    Ok(())
+}
+
+/// Checks the per-event pause flag, independent of the contract-wide pause
+/// checked by `require_not_paused`.
+fn require_event_not_paused(env: &Env, event_id: u32) -> Result<(), Error> {
+    if env
+        .storage()
+        .persistent()
+        .get(&DataKey::EventPaused(event_id))
+        .unwrap_or(false)
+    {
+        return Err(Error::EventPaused);
     }
     Ok(())
 }
@@ -584,6 +604,61 @@ impl NovaEventsContract {
         env.storage()
             .instance()
             .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Pauses a single event, blocking `buy_tickets`, `sponsor_event`, and
+    /// `resell_ticket` on it, independent of the contract-wide pause.
+    ///
+    /// Who may call:
+    /// - Only the event's organizer.
+    ///
+    /// Errors:
+    /// - `EventNotFound`, `Unauthorized`.
+    pub fn pause_event(env: Env, organizer: Address, event_id: u32) -> Result<(), Error> {
+        organizer.require_auth();
+        let event: Event = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Event(event_id))
+            .ok_or(Error::EventNotFound)?;
+        if event.organizer != organizer {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::EventPaused(event_id), &true);
+        Ok(())
+    }
+
+    /// Resumes an event paused via `pause_event`.
+    ///
+    /// Who may call:
+    /// - Only the event's organizer.
+    ///
+    /// Errors:
+    /// - `EventNotFound`, `Unauthorized`.
+    pub fn unpause_event(env: Env, organizer: Address, event_id: u32) -> Result<(), Error> {
+        organizer.require_auth();
+        let event: Event = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Event(event_id))
+            .ok_or(Error::EventNotFound)?;
+        if event.organizer != organizer {
+            return Err(Error::Unauthorized);
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::EventPaused(event_id), &false);
+        Ok(())
+    }
+
+    /// Returns whether a specific event is paused by its organizer.
+    pub fn is_event_paused(env: Env, event_id: u32) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EventPaused(event_id))
             .unwrap_or(false)
     }
 
@@ -840,7 +915,9 @@ impl NovaEventsContract {
     /// - The buyer address passed must authorize the call (`buyer.require_auth()`).
     ///
     /// Errors:
-    /// - `ContractPaused`, `InvalidAmount`, `EventNotFound`, `EventNotActive`, `TiersNotFound`,
+    /// - `ContractPaused`, `EventPaused` (the event itself was paused via
+    ///   `pause_event`, independent of the contract-wide pause),
+    ///   `InvalidAmount`, `EventNotFound`, `EventNotActive`, `TiersNotFound`,
     ///   `InvalidTier`, `TierSoldOut`, `InvalidAmount` (on arithmetic overflow), `NotInitialized`
     ///   (if token address missing).
     pub fn buy_tickets(
@@ -851,6 +928,7 @@ impl NovaEventsContract {
         quantity: u32,
     ) -> Result<Vec<u32>, Error> {
         require_not_paused(&env)?;
+        require_event_not_paused(&env, event_id)?;
         buyer.require_auth();
 
         if quantity == 0 {
@@ -1373,7 +1451,9 @@ impl NovaEventsContract {
     ///   their USDC is what moves.
     ///
     /// Errors:
-    /// - `ContractPaused`, `EventNotFound`, `TicketNotFound`, `EventNotActive`,
+    /// - `ContractPaused`, `EventPaused` (the event itself was paused via
+    ///   `pause_event`, independent of the contract-wide pause),
+    /// - `EventNotFound`, `TicketNotFound`, `EventNotActive`,
     /// - `NotOwner`, `InvalidRecipient`, `AlreadyRedeemed`,
     /// - `ResalePriceExceedsCap` if resale rules are set and `price` is
     ///   negative, or positive and exceeds the configured max price.
@@ -1387,6 +1467,7 @@ impl NovaEventsContract {
         price: i128,
     ) -> Result<(), Error> {
         require_not_paused(&env)?;
+        require_event_not_paused(&env, event_id)?;
         from.require_auth();
 
         let event: Event = env
@@ -1514,6 +1595,7 @@ impl NovaEventsContract {
         amount: i128,
     ) -> Result<(), Error> {
         require_not_paused(&env)?;
+        require_event_not_paused(&env, event_id)?;
         sponsor.require_auth();
 
         if amount <= 0 {
