@@ -3942,3 +3942,177 @@ fn test_set_resale_rules_extends_ttl() {
         assert_eq!(ttl, TTL_EXTEND_TO);
     });
 }
+
+#[test]
+fn test_buy_tickets_extends_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let tiers_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Tiers(event_id))
+    });
+    assert!(tiers_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    let ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &3);
+
+    env.as_contract(&client.address, || {
+        let tiers_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Tiers(event_id));
+        assert_eq!(tiers_ttl, TTL_EXTEND_TO);
+
+        for i in 0..ticket_ids.len() {
+            let ticket_id = ticket_ids.get(i).unwrap();
+            let ticket_ttl = env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+            assert_eq!(ticket_ttl, TTL_EXTEND_TO);
+        }
+    });
+}
+
+#[test]
+fn test_sponsor_event_extends_ttl() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &1_000_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+
+    let event_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(event_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.sponsor_event(&sponsor, &event_id, &200_000_000_i128);
+
+    env.as_contract(&client.address, || {
+        let event_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id));
+        assert_eq!(event_ttl, TTL_EXTEND_TO);
+
+        let sponsorships_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Sponsorships(event_id));
+        assert_eq!(sponsorships_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_propose_admin_then_accept_admin_rotates_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let admin = client.get_admin();
+    let proposed = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed);
+    client.accept_admin(&proposed);
+
+    assert_eq!(client.get_admin(), proposed);
+}
+
+#[test]
+fn test_accept_admin_from_non_proposed_address_fails_unauthorized() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let admin = client.get_admin();
+    let proposed = Address::generate(&env);
+    let impostor = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed);
+    let result = client.try_accept_admin(&impostor);
+
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert_eq!(client.get_admin(), admin);
+}
+
+#[test]
+fn test_accept_admin_without_pending_proposal_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let proposed = Address::generate(&env);
+
+    let result = client.try_accept_admin(&proposed);
+
+    assert_eq!(result, Err(Ok(Error::NoPendingAdminProposal)));
+}
+
+#[test]
+fn test_set_admin_clears_pending_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let admin = client.get_admin();
+    let proposed = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed);
+    client.set_admin(&admin, &new_admin);
+
+    let result = client.try_accept_admin(&proposed);
+    assert_eq!(result, Err(Ok(Error::NoPendingAdminProposal)));
+    assert_eq!(client.get_admin(), new_admin);
+
+    let has_pending = env.as_contract(&client.address, || {
+        env.storage().instance().has(&DataKey::ProposedAdmin)
+    });
+    assert!(!has_pending);
+}
+
+#[test]
+fn test_propose_admin_requires_current_admin_not_proposed_auth() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let admin = client.get_admin();
+    let proposed = Address::generate(&env);
+
+    client.propose_admin(&admin, &proposed);
+
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, admin);
+    assert!(auths.iter().all(|(addr, _)| addr != &proposed));
+
+    let impostor = Address::generate(&env);
+    let result = client.try_propose_admin(&impostor, &proposed);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
