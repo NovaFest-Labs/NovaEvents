@@ -381,6 +381,8 @@ pub enum DataKey {
     TierBuyerCount(u32, u32, Address),
     /// Set once a sponsor has claimed their refund from a cancelled event.
     SponsorRefunded(u32, Address),
+    /// Set once a sponsor has claimed their ticket-revenue share.
+    SponsorRevenueClaimed(u32, Address),
     /// Running total refunded for an event via claim_ticket_refund /
     /// claim_sponsorship_refund. Read by get_event_summary.
     RefundedTotal(u32),
@@ -504,6 +506,9 @@ fn claim_ticket_refund_inner(
         .get(ticket.tier_index)
         .expect("ticket tier index must exist")
         .price;
+    if amount > event.balance {
+        return Err(Error::InsufficientBalance);
+    }
     let token_addr: Address = env
         .storage()
         .instance()
@@ -782,9 +787,10 @@ impl NovaEventsContract {
             .instance()
             .get(&DataKey::EventCounter)
             .unwrap_or(0);
+        let next_event_id = event_id.checked_add(1).ok_or(Error::TooManyEvents)?;
         env.storage()
             .instance()
-            .set(&DataKey::EventCounter, &(event_id + 1));
+            .set(&DataKey::EventCounter, &next_event_id);
 
         let organizer_clone = organizer.clone();
         let event_name = name.clone();
@@ -1061,14 +1067,18 @@ impl NovaEventsContract {
             .persistent()
             .get(&DataKey::TicketCounter(event_id))
             .unwrap_or(0);
-        env.storage().persistent().set(
-            &DataKey::TicketCounter(event_id),
-            &(starting_ticket_id + quantity),
-        );
+        let next_ticket_id = starting_ticket_id
+            .checked_add(quantity)
+            .ok_or(Error::TierSoldOut)?;
+        env.storage()
+            .persistent()
+            .set(&DataKey::TicketCounter(event_id), &next_ticket_id);
 
         let mut ticket_ids: Vec<u32> = Vec::new(&env);
         for offset in 0..quantity {
-            let ticket_id = starting_ticket_id + offset;
+            let ticket_id = starting_ticket_id
+                .checked_add(offset)
+                .ok_or(Error::TierSoldOut)?;
             env.storage().persistent().set(
                 &DataKey::Ticket(event_id, ticket_id),
                 &Ticket {
@@ -1200,7 +1210,7 @@ impl NovaEventsContract {
         Ok(())
     }
 
-    /// Organizer cancels an `Active` event.
+    /// Organizer cancels an `Active` or `Ended` event.
     ///
     /// Only marks the event `Cancelled`; the collected funds stay in the
     /// contract and each party withdraws their own refund with
@@ -1211,7 +1221,7 @@ impl NovaEventsContract {
     ///
     /// Errors:
     /// - `ContractPaused`, `EventNotFound`, `Unauthorized`,
-    /// - `EventNotActive` if the event is already `Ended` or `Cancelled`.
+    /// - `EventNotActive` if the event is already `Cancelled`.
     pub fn cancel_event(env: Env, organizer: Address, event_id: u32) -> Result<(), Error> {
         require_not_paused(&env)?;
         organizer.require_auth();
@@ -1224,7 +1234,7 @@ impl NovaEventsContract {
         if event.organizer != organizer {
             return Err(Error::Unauthorized);
         }
-        if event.status != EventStatus::Active {
+        if event.status != EventStatus::Active && event.status != EventStatus::Ended {
             return Err(Error::EventNotActive);
         }
 
@@ -1337,6 +1347,9 @@ impl NovaEventsContract {
         }
         if amount == 0 {
             return Err(Error::NoRefundDue);
+        }
+        if amount > event.balance {
+            return Err(Error::InsufficientBalance);
         }
         let token_addr: Address = env
             .storage()
@@ -1779,6 +1792,92 @@ impl NovaEventsContract {
         );
 
         Ok(())
+    }
+
+    /// Sponsor claims their basis-point share of ticket revenue after the
+    /// event has ended. Organizer payouts made before this call reduce the
+    /// event balance from which the claim can be paid.
+    ///
+    /// The claim is recorded in the event's payout ledger and may be made only
+    /// once per sponsor.
+    pub fn claim_sponsor_revenue(env: Env, sponsor: Address, event_id: u32) -> Result<i128, Error> {
+        require_not_paused(&env)?;
+        sponsor.require_auth();
+
+        let mut event: Event = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Event(event_id))
+            .ok_or(Error::EventNotFound)?;
+        if event.status != EventStatus::Ended {
+            return Err(Error::EventNotEnded);
+        }
+
+        let claimed_key = DataKey::SponsorRevenueClaimed(event_id, sponsor.clone());
+        if env.storage().persistent().has(&claimed_key) {
+            return Err(Error::AlreadyRefunded);
+        }
+
+        let share = Self::get_sponsor_share(env.clone(), event_id, sponsor.clone())?;
+        if share == 0 {
+            return Err(Error::NoRefundDue);
+        }
+
+        let summary = Self::get_event_summary(env.clone(), event_id)?;
+        let amount = summary
+            .ticket_revenue
+            .checked_mul(share)
+            .ok_or(Error::InvalidAmount)?
+            / 10_000;
+        if amount == 0 {
+            return Err(Error::NoRefundDue);
+        }
+        if amount > event.balance {
+            return Err(Error::InsufficientBalance);
+        }
+
+        let mut payouts: Vec<Payout> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Payouts(event_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if payouts.len() >= MAX_PAYOUTS {
+            return Err(Error::TooManyPayouts);
+        }
+
+        event.balance -= amount;
+        env.storage()
+            .persistent()
+            .set(&DataKey::Event(event_id), &event);
+        env.storage().persistent().set(&claimed_key, &true);
+        bump_ttl(&env, &claimed_key);
+
+        payouts.push_back(Payout {
+            recipient: sponsor.clone(),
+            amount,
+        });
+        env.storage()
+            .persistent()
+            .set(&DataKey::Payouts(event_id), &payouts);
+        bump_ttl(&env, &DataKey::Payouts(event_id));
+
+        let token_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+        TokenClient::new(&env, &token_addr).transfer(
+            &env.current_contract_address(),
+            &sponsor,
+            &amount,
+        );
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "sponsor_revenue_claimed"),),
+            (event_id, sponsor, amount),
+        );
+
+        Ok(amount)
     }
 
     /// Renews `event_id`'s persistent-storage TTL (see `TTL_EXTEND_TO`), so
