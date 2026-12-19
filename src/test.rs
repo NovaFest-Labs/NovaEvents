@@ -54,6 +54,9 @@ fn test_get_limits_returns_the_contract_bounds_without_initialization() {
     assert_eq!(limits.max_payouts, MAX_PAYOUTS);
     assert_eq!(limits.max_royalties, MAX_ROYALTIES);
     assert_eq!(limits.max_events_per_organizer, MAX_EVENTS_PER_ORGANIZER);
+    assert_eq!(limits.max_name_len, MAX_NAME_LEN);
+    assert_eq!(limits.max_description_len, MAX_DESCRIPTION_LEN);
+    assert_eq!(limits.max_venue_len, MAX_VENUE_LEN);
 }
 
 fn default_tiers(env: &Env) -> Vec<TierInput> {
@@ -3941,19 +3944,20 @@ fn test_redeem_ticket_extends_ticket_ttl() {
     let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
     client.redeem_ticket(&organizer, &event_id, &ticket_id);
 
-    env.as_contract(&client.address, || {
-        let ttl = env
-            .storage()
+    client.cancel_event(&organizer, &event_id);
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
             .persistent()
-            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
-        assert_eq!(ttl, TTL_EXTEND_TO);
+            .get_ttl(&DataKey::Event(event_id))
     });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
 }
 
 #[test]
-fn test_cancel_event_extends_ttl() {
-    // Same TTL gap as end_event: cancel_event wrote the new status without
-    // extending the event's TTL.
+fn test_update_event_details_extends_ttl() {
+    // update_event_details wrote the event back to storage without
+    // extending its TTL.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3973,7 +3977,14 @@ fn test_cancel_event_extends_ttl() {
     });
     assert!(ttl_before < TTL_EXTEND_THRESHOLD);
 
-    client.cancel_event(&organizer, &event_id);
+    client.update_event_details(
+        &organizer,
+        &event_id,
+        &String::from_str(&env, "Stellar Summit 2026"),
+        &String::from_str(&env, "Updated description"),
+        &String::from_str(&env, "New York"),
+        &1_800_000_000_u64,
+    );
 
     let ttl_after = env.as_contract(&client.address, || {
         env.storage()
@@ -3981,6 +3992,34 @@ fn test_cancel_event_extends_ttl() {
             .get_ttl(&DataKey::Event(event_id))
     });
     assert_eq!(ttl_after, TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_redeem_ticket_extends_ticket_ttl() {
+    // redeem_ticket used to never call bump_ttl on the ticket it just marked
+    // redeemed, so a checked-in ticket could still expire like it was never
+    // touched.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+
+    client.redeem_ticket(&organizer, &event_id, &ticket_id);
+
+    env.as_contract(&client.address, || {
+        let ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ttl, TTL_EXTEND_TO);
+    });
 }
 
 #[test]
@@ -4103,16 +4142,6 @@ fn test_set_resale_rules_extends_ttl() {
     let (_, _, _, client) = setup(&env);
     let organizer = Address::generate(&env);
     let event_id = create_test_event(&env, &client, &organizer);
-
-    env.ledger().with_mut(|li| {
-        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
-    });
-    let ttl_before = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
 
     client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
 

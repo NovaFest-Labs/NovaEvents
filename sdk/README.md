@@ -127,6 +127,7 @@ new NovaEventsClient(opts?: {
 | `unpause(admin, opts)` | Resume normal operations after an emergency pause |
 | `set_admin(current_admin, new_admin, opts)` | Rotate the admin role (takes effect immediately) |
 | `payout(organizer, event_id, recipient, amount, opts)` | Disburse USDC from an Ended event's balance |
+| `bump_event_ttl(event_id, opts)` | Keeps an event's storage alive by bumping its TTL (callable by anyone) |
 
 ### Read-only methods
 
@@ -137,6 +138,8 @@ new NovaEventsClient(opts?: {
 | `get_ticket(event_id, ticket_id)` | `Ticket` | Specific ticket details |
 | `get_sponsorships(event_id)` | `Sponsorship[]` | All sponsorships for an event |
 | `get_events_by_organizer(organizer)` | `number[]` | IDs of every event created by an organizer |
+| `get_organizer_events_by_status(organizer, status)` | `number[]` | IDs of an organizer's events currently in `status` |
+| `get_tier_availability(event_id, tier_index)` | `number` | Number of tickets still available for a tier |
 | `event_count()` | `number` | Total number of events |
 | `ticket_count(event_id)` | `number` | Tickets sold for an event |
 | `get_token()` | `string` | Configured USDC token contract address |

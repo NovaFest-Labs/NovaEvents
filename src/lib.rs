@@ -222,6 +222,9 @@ pub struct ContractLimits {
     pub max_payouts: u32,
     pub max_royalties: u32,
     pub max_events_per_organizer: u32,
+    pub max_name_len: u32,
+    pub max_description_len: u32,
+    pub max_venue_len: u32,
 }
 
 #[contracttype]
@@ -554,6 +557,9 @@ impl NovaEventsContract {
             max_payouts: MAX_PAYOUTS,
             max_royalties: MAX_ROYALTIES,
             max_events_per_organizer: MAX_EVENTS_PER_ORGANIZER,
+            max_name_len: MAX_NAME_LEN,
+            max_description_len: MAX_DESCRIPTION_LEN,
+            max_venue_len: MAX_VENUE_LEN,
         }
     }
 
