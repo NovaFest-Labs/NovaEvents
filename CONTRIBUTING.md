@@ -142,7 +142,7 @@ afterward.
 - This is a `no_std` Soroban contract. Don't introduce `std`-only dependencies.
 - Storage: use `persistent` for per-event data, `instance` for contract-wide config.
 - Auth: any function that changes state on behalf of a user must call `address.require_auth()` at the top.
-- Error handling: `panic!` with a short descriptive string is fine for contract-level invariant violations.
+- Error handling: functions return `Result<_, Error>` using the typed `#[contracterror]` `Error` enum; return the variant that fits the failure, and add a new variant if none does. Don't `panic!`.
 - Comments: only add a comment when the *why* is non-obvious. Don't describe what the code does — the code does that.
 
 ## AI-assisted contributions

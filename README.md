@@ -70,6 +70,13 @@ This repository is built and contributed to in stages. The **core** is implement
 - An aggregated financial summary per event, so an auditor can verify collected vs. paid-out funds in one call
 - Emergency pause / unpause controls for the contract admin
 - Read access to event state, sponsorships, payouts, royalties, and ticket records
+- Two-step admin transfer: `propose_admin` and `accept_admin`
+- Introspection queries for the contract version and its public input limits (`get_contract_version`, `get_limits`, including the event name, description, and venue length caps)
+- Batched ticket refunds for a cancelled event (`batch_claim_ticket_refunds`)
+- Event storage TTL extension (`bump_event_ttl`)
+- Optional per-tier purchase cap per buyer
+- On-chain events emitted for state-changing actions
+- Contract metadata exposed via `contractmeta!`
 - A TypeScript SDK for the contract, in [`sdk/`](./sdk)
 
 The rest of the platform lives in companion repositories: a web frontend with QR-code-based check-in ([NovaEvents-app](https://github.com/NovaFest-Labs/NovaEvents-app)) and an off-chain API for indexing, notifications, and media ([NovaEvents-api](https://github.com/NovaFest-Labs/NovaEvents-api)).
