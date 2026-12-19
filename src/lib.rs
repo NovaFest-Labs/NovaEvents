@@ -222,6 +222,9 @@ pub struct ContractLimits {
     pub max_payouts: u32,
     pub max_royalties: u32,
     pub max_events_per_organizer: u32,
+    pub max_name_len: u32,
+    pub max_description_len: u32,
+    pub max_venue_len: u32,
 }
 
 #[contracttype]
@@ -517,6 +520,7 @@ fn claim_ticket_refund_inner(
         .set(&DataKey::Event(event_id), &event);
 
     TokenClient::new(env, &token_addr).transfer(&env.current_contract_address(), owner, &amount);
+    #[allow(deprecated)]
     env.events().publish(
         (
             String::from_str(env, "TicketRefundClaimed"),
@@ -548,6 +552,9 @@ impl NovaEventsContract {
             max_payouts: MAX_PAYOUTS,
             max_royalties: MAX_ROYALTIES,
             max_events_per_organizer: MAX_EVENTS_PER_ORGANIZER,
+            max_name_len: MAX_NAME_LEN,
+            max_description_len: MAX_DESCRIPTION_LEN,
+            max_venue_len: MAX_VENUE_LEN,
         }
     }
 
@@ -571,6 +578,7 @@ impl NovaEventsContract {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::EventCounter, &0u32);
+        #[allow(deprecated)]
         env.events().publish(
             (String::from_str(&env, "ContractInitialized"), admin),
             token,
@@ -600,10 +608,9 @@ impl NovaEventsContract {
             return Err(Error::Unauthorized);
         }
         env.storage().instance().set(&DataKey::Paused, &true);
-        env.events().publish(
-            (String::from_str(&env, "ContractPaused"), admin),
-            (),
-        );
+        #[allow(deprecated)]
+        env.events()
+            .publish((String::from_str(&env, "ContractPaused"), admin), ());
         Ok(())
     }
 
@@ -1152,8 +1159,12 @@ impl NovaEventsContract {
             .persistent()
             .set(&DataKey::Ticket(event_id, ticket_id), &ticket);
         bump_ttl(&env, &DataKey::Ticket(event_id, ticket_id));
+        #[allow(deprecated)]
         env.events().publish(
-            (String::from_str(&env, "TicketRedeemed"), (event_id, ticket_id)),
+            (
+                String::from_str(&env, "TicketRedeemed"),
+                (event_id, ticket_id),
+            ),
             organizer,
         );
         Ok(())
@@ -1183,10 +1194,9 @@ impl NovaEventsContract {
             .persistent()
             .set(&DataKey::Event(event_id), &event);
         bump_ttl(&env, &DataKey::Event(event_id));
-        env.events().publish(
-            (String::from_str(&env, "EventEnded"), event_id),
-            organizer,
-        );
+        #[allow(deprecated)]
+        env.events()
+            .publish((String::from_str(&env, "EventEnded"), event_id), organizer);
         Ok(())
     }
 
@@ -1223,6 +1233,7 @@ impl NovaEventsContract {
             .persistent()
             .set(&DataKey::Event(event_id), &event);
         bump_ttl(&env, &DataKey::Event(event_id));
+        #[allow(deprecated)]
         env.events().publish(
             (String::from_str(&env, "EventCancelled"), event_id),
             organizer,
@@ -1347,6 +1358,7 @@ impl NovaEventsContract {
             &sponsor,
             &amount,
         );
+        #[allow(deprecated)]
         env.events().publish(
             (String::from_str(&env, "SponsorshipRefundClaimed"), event_id),
             (sponsor, amount),
@@ -1602,7 +1614,14 @@ impl NovaEventsContract {
             #[allow(deprecated)]
             env.events().publish(
                 (Symbol::new(&env, "ticket_resold"),),
-                (event_id, ticket_id, from.clone(), to.clone(), price, royalty),
+                (
+                    event_id,
+                    ticket_id,
+                    from.clone(),
+                    to.clone(),
+                    price,
+                    royalty,
+                ),
             );
         } else {
             transfer_ticket_ownership(&env, event_id, ticket_id, &mut ticket, &to)?;
@@ -2077,11 +2096,7 @@ impl NovaEventsContract {
     }
 
     /// Proposes a new admin. The proposed address must later call `accept_admin`.
-    pub fn propose_admin(
-        env: Env,
-        current_admin: Address,
-        proposed: Address,
-    ) -> Result<(), Error> {
+    pub fn propose_admin(env: Env, current_admin: Address, proposed: Address) -> Result<(), Error> {
         current_admin.require_auth();
         let stored_admin: Address = env
             .storage()
@@ -2116,10 +2131,8 @@ impl NovaEventsContract {
         env.storage().instance().set(&DataKey::Admin, &proposed);
         env.storage().instance().remove(&DataKey::ProposedAdmin);
         #[allow(deprecated)]
-        env.events().publish(
-            (Symbol::new(&env, "admin_changed"),),
-            (old_admin, proposed),
-        );
+        env.events()
+            .publish((Symbol::new(&env, "admin_changed"),), (old_admin, proposed));
         Ok(())
     }
 
