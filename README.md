@@ -36,6 +36,8 @@ It also opens a door for the wider community: anyone whose work revolves around 
 
 The platform is built around a Soroban smart contract (Rust) that holds event state and enforces the rules of funding, sales, and payouts. The contract is the single source of truth; clients (CLI, scripts, or a future frontend) read from and write to it through the Stellar network.
 
+Admin transfers should use the two-step `propose_admin` → `accept_admin` path rather than a direct `set_admin` rotation, because the incoming admin must actively accept before the change takes effect.
+
 ### Core concepts
 
 - **Event** — created by an organizer; holds metadata, a funding goal, ticket tiers, and the current balance of collected funds.
@@ -48,6 +50,7 @@ The platform is built around a Soroban smart contract (Rust) that holds event st
 
 | Role | Can do |
 |------|--------|
+| Admin | Pause/unpause the contract, rotate admin directly with `set_admin`, or use the safer two-step `propose_admin` → `accept_admin` transfer (`set_admin` clears any pending proposal) |
 | Organizer | Create events, define tiers, check in tickets, trigger payouts |
 | Sponsor | Contribute funds to an event; view all sponsorships |
 | Attendee | Buy tickets; hold and verify ownership; (optionally) transfer |
