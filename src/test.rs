@@ -2091,6 +2091,68 @@ fn test_multiple_payouts_accumulate_in_ledger() {
     assert_eq!(token.balance(&worker_b), 2_000_000_i128);
 }
 
+#[test]
+fn test_claim_sponsor_revenue_pays_ticket_revenue_share_once_after_payout() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&sponsor, &500_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.buy_ticket(&buyer, &event_id, &0);
+    client.sponsor_event(&sponsor, &event_id, &100_000_000_i128);
+    client.end_event(&organizer, &event_id);
+    client.payout(&organizer, &event_id, &organizer, &50_000_000_i128);
+
+    let distributed = client.claim_sponsor_revenue(&sponsor, &event_id);
+    assert_eq!(distributed, 10_000_000_i128);
+    assert_eq!(client.get_balance(&event_id), 50_000_000_i128);
+
+    let payouts = client.get_payouts(&event_id);
+    assert_eq!(payouts.len(), 2);
+    assert_eq!(payouts.get(1).unwrap().recipient, sponsor);
+    assert_eq!(payouts.get(1).unwrap().amount, 10_000_000_i128);
+
+    let summary = client.get_event_summary(&event_id);
+    assert_eq!(summary.ticket_revenue, 10_000_000_i128);
+    assert_eq!(summary.sponsorship_total, 100_000_000_i128);
+    assert_eq!(
+        summary.total_collected,
+        summary.total_paid_out + summary.refunded_total + summary.balance
+    );
+
+    let token = TokenClient::new(&env, &token_addr);
+    assert_eq!(token.balance(&sponsor), 410_000_000_i128);
+    assert_eq!(
+        client.try_claim_sponsor_revenue(&sponsor, &event_id),
+        Err(Ok(Error::AlreadyRefunded))
+    );
+}
+
+#[test]
+fn test_claim_sponsor_revenue_requires_ended_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &500_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.sponsor_event(&sponsor, &event_id, &100_000_000_i128);
+
+    assert_eq!(
+        client.try_claim_sponsor_revenue(&sponsor, &event_id),
+        Err(Ok(Error::EventNotEnded))
+    );
+}
+
 // ─── Event summary tests ─────────────────────────────────────────────────────
 
 #[test]
@@ -2676,12 +2738,7 @@ fn test_get_org_events_by_status_paged_filters_and_pages() {
     let ended_id = create_test_event(&env, &client, &organizer);
     client.end_event(&organizer, &ended_id);
 
-    let page = client.get_org_events_by_status_paged(
-        &organizer,
-        &EventStatus::Active,
-        &1,
-        &1,
-    );
+    let page = client.get_org_events_by_status_paged(&organizer, &EventStatus::Active, &1, &1);
     assert_eq!(page.len(), 1);
     assert_eq!(page.get(0).unwrap(), active_ids[1]);
 }
@@ -3097,15 +3154,81 @@ fn test_cancel_event_rejects_non_active_event() {
     let organizer = Address::generate(&env);
     let event_id = create_test_event(&env, &client, &organizer);
 
-    client.end_event(&organizer, &event_id);
-    let result = client.try_cancel_event(&organizer, &event_id);
-    assert_eq!(result, Err(Ok(Error::EventNotActive)));
-
-    // Double cancellation also rejected.
-    let id2 = create_test_event(&env, &client, &organizer);
-    client.cancel_event(&organizer, &id2);
-    let second = client.try_cancel_event(&organizer, &id2);
+    client.cancel_event(&organizer, &event_id);
+    let second = client.try_cancel_event(&organizer, &event_id);
     assert_eq!(second, Err(Ok(Error::EventNotActive)));
+}
+
+#[test]
+fn test_cancel_event_allows_ended_event_and_refunds_ticket_and_sponsor() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&sponsor, &500_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    client.sponsor_event(&sponsor, &event_id, &100_000_000_i128);
+    client.end_event(&organizer, &event_id);
+    client.cancel_event(&organizer, &event_id);
+
+    assert_eq!(client.get_event(&event_id).status, EventStatus::Cancelled);
+    assert_eq!(
+        client.claim_ticket_refund(&buyer, &event_id, &ticket_id),
+        10_000_000_i128
+    );
+    assert_eq!(
+        client.claim_sponsorship_refund(&sponsor, &event_id),
+        100_000_000_i128
+    );
+    assert_eq!(
+        TokenClient::new(&env, &token_addr).balance(&buyer),
+        100_000_000_i128
+    );
+    assert_eq!(
+        TokenClient::new(&env, &token_addr).balance(&sponsor),
+        500_000_000_i128
+    );
+}
+
+#[test]
+fn test_cancel_ended_event_after_partial_payout_only_refunds_remaining_balance() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+    token_admin.mint(&sponsor, &500_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    client.sponsor_event(&sponsor, &event_id, &100_000_000_i128);
+    client.end_event(&organizer, &event_id);
+    client.payout(&organizer, &event_id, &organizer, &50_000_000_i128);
+    client.cancel_event(&organizer, &event_id);
+
+    assert_eq!(
+        client.claim_ticket_refund(&buyer, &event_id, &ticket_id),
+        10_000_000_i128
+    );
+    assert_eq!(
+        client.try_claim_sponsorship_refund(&sponsor, &event_id),
+        Err(Ok(Error::InsufficientBalance))
+    );
+
+    let summary = client.get_event_summary(&event_id);
+    assert_eq!(
+        summary.total_collected,
+        summary.total_paid_out + summary.refunded_total + summary.balance
+    );
 }
 
 #[test]
@@ -3580,6 +3703,53 @@ fn test_buy_tickets_quantity_overflow_returns_tier_sold_out() {
 }
 
 #[test]
+fn test_buy_tickets_ticket_counter_overflow_returns_tier_sold_out() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::TicketCounter(event_id), &u32::MAX);
+    });
+
+    token_admin.mint(&buyer, &20_000_000_i128);
+    let result = client.try_buy_tickets(&buyer, &event_id, &0, &1);
+    assert_eq!(result, Err(Ok(Error::TierSoldOut)));
+}
+
+#[test]
+fn test_create_event_counter_overflow_returns_too_many_events() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    env.as_contract(&client.address, || {
+        env.storage()
+            .instance()
+            .set(&DataKey::EventCounter, &u32::MAX);
+    });
+
+    let result = client.try_create_event(
+        &organizer,
+        &String::from_str(&env, "Overflow Event"),
+        &String::from_str(&env, "Testing event counter overflow"),
+        &String::from_str(&env, "Testland"),
+        &1_750_000_000_u64,
+        &1_i128,
+        &default_tiers(&env),
+    );
+    assert_eq!(result, Err(Ok(Error::TooManyEvents)));
+}
+
+#[test]
 fn test_redeem_ticket_nonexistent_event_returns_event_not_found() {
     // Issue #67: redeem_ticket must return EventNotFound for a nonexistent event_id,
     // similar to how test_sponsor_nonexistent_event_fails works (issue #60).
@@ -3723,10 +3893,6 @@ fn test_end_event_extends_ttl() {
     // end_event used to update the event's status without calling
     // bump_ttl, so an event ended long after creation could have its TTL
     // run out even though it was just written to.
-fn test_redeem_ticket_extends_ticket_ttl() {
-    // redeem_ticket used to never call bump_ttl on the ticket it just marked
-    // redeemed, so a checked-in ticket could still expire like it was never
-    // touched.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3757,16 +3923,22 @@ fn test_redeem_ticket_extends_ticket_ttl() {
 }
 
 #[test]
-fn test_cancel_event_extends_ttl() {
-    // Same TTL gap as end_event: cancel_event wrote the new status without
-    // extending the event's TTL.
+fn test_redeem_ticket_extends_ticket_ttl() {
+    // redeem_ticket used to never call bump_ttl on the ticket it just marked
+    // redeemed, so a checked-in ticket could still expire like it was never
+    // touched.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
     let (_, token_admin, _, client) = setup(&env);
     let organizer = Address::generate(&env);
     let buyer = Address::generate(&env);
-    token_admin.mint(&buyer, &100_000_000_i128);
     let event_id = create_test_event(&env, &client, &organizer);
-    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
+    token_admin.mint(&buyer, &100_000_000_i128);
 
+    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
     client.redeem_ticket(&organizer, &event_id, &ticket_id);
 
     env.as_contract(&client.address, || {
@@ -3779,9 +3951,9 @@ fn test_cancel_event_extends_ttl() {
 }
 
 #[test]
-fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
-    // claim_ticket_refund wrote DataKey::TicketRefunded and
-    // DataKey::RefundedTotal without ever extending their TTL.
+fn test_cancel_event_extends_ttl() {
+    // Same TTL gap as end_event: cancel_event wrote the new status without
+    // extending the event's TTL.
     use soroban_sdk::testutils::storage::Persistent as _;
 
     let env = Env::default();
@@ -3812,17 +3984,22 @@ fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
 }
 
 #[test]
-fn test_update_event_details_extends_ttl() {
-    // update_event_details wrote the event back to storage without
-    // extending its TTL.
+fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
+    // claim_ticket_refund wrote DataKey::TicketRefunded and
+    // DataKey::RefundedTotal without ever extending their TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
     let (_, token_admin, _, client) = setup(&env);
     let organizer = Address::generate(&env);
     let buyer = Address::generate(&env);
     token_admin.mint(&buyer, &100_000_000_i128);
     let event_id = create_test_event(&env, &client, &organizer);
     let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
-    client.cancel_event(&organizer, &event_id);
 
+    client.cancel_event(&organizer, &event_id);
     client.claim_ticket_refund(&buyer, &event_id, &ticket_id);
 
     env.as_contract(&client.address, || {
@@ -3838,6 +4015,46 @@ fn test_update_event_details_extends_ttl() {
             .get_ttl(&DataKey::RefundedTotal(event_id));
         assert_eq!(total_ttl, TTL_EXTEND_TO);
     });
+}
+
+#[test]
+fn test_update_event_details_extends_ttl() {
+    // update_event_details wrote the event back to storage without
+    // extending its TTL.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.update_event_details(
+        &organizer,
+        &event_id,
+        &String::from_str(&env, "Updated"),
+        &String::from_str(&env, "Updated description"),
+        &String::from_str(&env, "New York"),
+        &1_800_000_000_u64,
+    );
+
+    let ttl_after = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Event(event_id))
+    });
+    assert_eq!(ttl_after, TTL_EXTEND_TO);
 }
 
 #[test]
@@ -3897,21 +4114,6 @@ fn test_set_resale_rules_extends_ttl() {
     });
     assert!(ttl_before < TTL_EXTEND_THRESHOLD);
 
-    client.update_event_details(
-        &organizer,
-        &event_id,
-        &String::from_str(&env, "Stellar Summit 2026"),
-        &String::from_str(&env, "Updated description"),
-        &String::from_str(&env, "New York"),
-        &1_800_000_000_u64,
-    );
-
-    let ttl_after = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert_eq!(ttl_after, TTL_EXTEND_TO);
     client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
 
     env.as_contract(&client.address, || {

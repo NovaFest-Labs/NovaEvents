@@ -64,8 +64,9 @@ This repository is built and contributed to in stages. The **core** is implement
 - Ticket purchase in USDC, settled on-chain, producing an ownership record
 - Check-in / redeem (organizer marks a ticket as used)
 - Sponsorship contributions in USDC, recorded publicly per sponsor, with a per-sponsor share (in basis points) readable on-chain
-- Event lifecycle controls: ending an event, and cancelling one, after which each ticket holder and sponsor claims their own refund
+- Event lifecycle controls: ending an event, and cancelling one from either Active or Ended status, after which each ticket holder and sponsor claims their own refund
 - Organizer-triggered payouts to recipients (e.g. workers) after an event ends, recorded on-chain alongside the funds collected
+- Sponsor-claimed revenue sharing from ticket revenue after an event ends, with one-time claims recorded in the payout ledger
 - Ticket transfer, plus per-event resale rules (price cap and organizer royalty)
 - An aggregated financial summary per event, so an auditor can verify collected vs. paid-out funds in one call
 - Emergency pause / unpause controls for the contract admin
@@ -75,8 +76,6 @@ This repository is built and contributed to in stages. The **core** is implement
 The rest of the platform lives in companion repositories: a web frontend with QR-code-based check-in ([NovaEvents-app](https://github.com/NovaFest-Labs/NovaEvents-app)) and an off-chain API for indexing, notifications, and media ([NovaEvents-api](https://github.com/NovaFest-Labs/NovaEvents-api)).
 
 ### Planned (open for contribution)
-
-- Distributing revenue back to sponsors in proportion to their share (today the share is calculable and auditable on-chain, but nothing pays it out automatically)
 - Automated or batched payroll distribution to workers (today each payout is a separate, organizer-triggered transaction)
 
 If you're a contributor looking for where to start, check the **Issues** tab — each issue is scoped with clear acceptance criteria.

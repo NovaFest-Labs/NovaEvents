@@ -586,6 +586,25 @@ export class NovaEventsClient {
   }
 
   /**
+   * Sponsor claims their basis-point share of ticket revenue after the event
+   * ends. Organizer payouts made before this call reduce the available balance.
+   * @returns The amount distributed, in USDC stroops.
+   */
+  async claim_sponsor_revenue(
+    sponsor: string,
+    event_id: number,
+    opts: SignerOptions
+  ): Promise<bigint> {
+    const op = this.contract.call(
+      "claim_sponsor_revenue",
+      addressToScVal(sponsor),
+      nativeToScVal(event_id, { type: "u32" })
+    );
+    const result = await this.invoke(op, opts);
+    return scValToNative(result) as bigint;
+  }
+
+  /**
    * Sponsor contributes USDC to an event.
    * Contribution is recorded publicly against the sponsor's address.
    */
