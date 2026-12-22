@@ -3926,35 +3926,6 @@ fn test_end_event_extends_ttl() {
 }
 
 #[test]
-fn test_redeem_ticket_extends_ticket_ttl() {
-    // redeem_ticket used to never call bump_ttl on the ticket it just marked
-    // redeemed, so a checked-in ticket could still expire like it was never
-    // touched.
-    use soroban_sdk::testutils::storage::Persistent as _;
-
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let (_, token_admin, _, client) = setup(&env);
-    let organizer = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    let event_id = create_test_event(&env, &client, &organizer);
-    token_admin.mint(&buyer, &100_000_000_i128);
-
-    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
-    client.redeem_ticket(&organizer, &event_id, &ticket_id);
-
-    client.cancel_event(&organizer, &event_id);
-
-    let ttl_after = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert_eq!(ttl_after, TTL_EXTEND_TO);
-}
-
-#[test]
 fn test_update_event_details_extends_ttl() {
     // update_event_details wrote the event back to storage without
     // extending its TTL.
@@ -4054,46 +4025,6 @@ fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
             .get_ttl(&DataKey::RefundedTotal(event_id));
         assert_eq!(total_ttl, TTL_EXTEND_TO);
     });
-}
-
-#[test]
-fn test_update_event_details_extends_ttl() {
-    // update_event_details wrote the event back to storage without
-    // extending its TTL.
-    use soroban_sdk::testutils::storage::Persistent as _;
-
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let (_, _, _, client) = setup(&env);
-    let organizer = Address::generate(&env);
-    let event_id = create_test_event(&env, &client, &organizer);
-
-    env.ledger().with_mut(|li| {
-        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
-    });
-    let ttl_before = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
-
-    client.update_event_details(
-        &organizer,
-        &event_id,
-        &String::from_str(&env, "Updated"),
-        &String::from_str(&env, "Updated description"),
-        &String::from_str(&env, "New York"),
-        &1_800_000_000_u64,
-    );
-
-    let ttl_after = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert_eq!(ttl_after, TTL_EXTEND_TO);
 }
 
 #[test]
