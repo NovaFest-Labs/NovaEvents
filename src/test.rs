@@ -4273,6 +4273,53 @@ fn test_set_resale_rules_extends_ttl() {
 }
 
 #[test]
+fn test_resell_ticket_extends_ttl() {
+    // A paid resale rewrites DataKey::Ticket with the new owner and appends
+    // to DataKey::Royalties; both must have their TTL renewed even when the
+    // event has gone quiet long enough for its entries to be aging out.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&seller, &50_000_000_i128);
+    token_admin.mint(&buyer, &50_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&seller, &event_id, &0);
+    client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ticket_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id))
+    });
+    assert!(ticket_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.resell_ticket(&seller, &event_id, &ticket_id, &buyer, &20_000_000_i128);
+
+    env.as_contract(&client.address, || {
+        let ticket_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ticket_ttl, TTL_EXTEND_TO);
+
+        let royalties_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Royalties(event_id));
+        assert_eq!(royalties_ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
 fn test_buy_tickets_extends_ttl() {
     use soroban_sdk::testutils::storage::Persistent as _;
 
