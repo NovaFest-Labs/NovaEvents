@@ -41,13 +41,22 @@ readonly FUNDING_GOAL=1000000000 # 100.0
 
 # Contract error codes (must stay in sync with `Error` in src/lib.rs).
 readonly ERR_EVENT_NOT_FOUND=3
+readonly ERR_INVALID_TIER=9
+readonly ERR_EMPTY_NAME=14
+readonly ERR_NO_REFUND_DUE=37
 readonly ERR_UNAUTHORIZED=6
 readonly ERR_EVENT_NOT_ACTIVE=7
 readonly ERR_ALREADY_REDEEMED=8
 readonly ERR_INVALID_RECIPIENT=26
+readonly ERR_CONTRACT_PAUSED=27
+readonly ERR_INVALID_MAX_RESALE_PRICE=29
+readonly ERR_INVALID_ROYALTY_BPS=30
+readonly ERR_RESALE_PRICE_EXCEEDS_CAP=31
 readonly ERR_EVENT_NOT_CANCELLED=35
 readonly ERR_ALREADY_REFUNDED=36
 readonly ERR_NO_PENDING_ADMIN_PROPOSAL=41
+readonly ERR_EVENT_PAUSED=43
+readonly ERR_BATCH_LENGTH_MISMATCH=44
 
 # ─── Output helpers ───────────────────────────────────────────────────────────
 
@@ -100,6 +109,9 @@ esac
 
 # Run from the repository root regardless of the caller's working directory.
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/lib.sh
+# shellcheck disable=SC1091 # The shared helper is relative to the repository root.
+source scripts/lib.sh
 
 # ─── Cleanup ──────────────────────────────────────────────────────────────────
 
@@ -301,7 +313,8 @@ pass "initialize accepted"
 assert_eq "$ORGANIZER" "$(call get_admin | tr -d '"')" "get_admin returns the admin"
 assert_eq "$TOKEN_ID"  "$(call get_token | tr -d '"')" "get_token returns the token"
 
-assert_eq "1.1.0" "$(call get_contract_version | tr -d '"')" \
+EXPECTED_VERSION="$(read_contract_version Cargo.toml)" || die "Could not read the authoritative contract version from Cargo.toml"
+assert_eq "$EXPECTED_VERSION" "$(call get_contract_version | tr -d '"')" \
     "get_contract_version returns the contract version"
 LIMITS_JSON=$(call get_limits)
 assert_json_eq '.max_tiers'                  "20"   "$LIMITS_JSON" "get_limits reports max_tiers"
@@ -357,6 +370,58 @@ assert_json_eq '.[1].name'         "VIP"           "$TIERS_JSON" "tier 1 is VIP"
 assert_json_eq '.[1].price'        "$TIER1_PRICE"  "$TIERS_JSON" "tier 1 price round-trips"
 assert_json_eq '.[0].tickets_sold' "0"             "$TIERS_JSON" "tier 0 has no sales yet"
 
+# ─── Pause, event details, and tier availability ──────────────────────────────
+
+step "Pause controls and public getters"
+
+assert_error "$ERR_UNAUTHORIZED" "non-admin cannot pause the contract" "$SPONSOR_KEY" \
+    pause --admin "$SPONSOR"
+tx "$ORGANIZER_KEY" pause --admin "$ORGANIZER" >/dev/null
+assert_eq "true" "$(call is_paused | tr -d '"')" "contract-wide pause is active"
+assert_error "$ERR_CONTRACT_PAUSED" "buy_ticket is blocked while the contract is paused" "$ATTENDEE_KEY" \
+    buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID" --tier_index 0
+assert_error "$ERR_UNAUTHORIZED" "non-admin cannot unpause the contract" "$SPONSOR_KEY" \
+    unpause --admin "$SPONSOR"
+tx "$ORGANIZER_KEY" unpause --admin "$ORGANIZER" >/dev/null
+assert_eq "false" "$(call is_paused | tr -d '"')" "contract-wide pause is restored"
+
+assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot pause an event" "$SPONSOR_KEY" \
+    pause_event --organizer "$SPONSOR" --event_id "$EVENT_ID"
+tx "$ORGANIZER_KEY" pause_event --organizer "$ORGANIZER" --event_id "$EVENT_ID" >/dev/null
+assert_eq "true" "$(call is_event_paused --event_id "$EVENT_ID" | tr -d '"')" \
+    "event-specific pause is active"
+assert_error "$ERR_EVENT_PAUSED" "buy_ticket is blocked while its event is paused" "$ATTENDEE_KEY" \
+    buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID" --tier_index 0
+assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot unpause an event" "$SPONSOR_KEY" \
+    unpause_event --organizer "$SPONSOR" --event_id "$EVENT_ID"
+tx "$ORGANIZER_KEY" unpause_event --organizer "$ORGANIZER" --event_id "$EVENT_ID" >/dev/null
+assert_eq "false" "$(call is_event_paused --event_id "$EVENT_ID" | tr -d '"')" \
+    "event-specific pause is restored"
+
+tx "$ORGANIZER_KEY" update_event_details \
+    --organizer "$ORGANIZER" \
+    --event_id "$EVENT_ID" \
+    --name "NovaFest Lagos 2027" \
+    --description "Updated end-to-end lifecycle description" \
+    --venue "Eko Convention Centre" \
+    --date_unix "$EVENT_DATE" >/dev/null
+UPDATED_EVENT_JSON=$(call get_event --event_id "$EVENT_ID")
+assert_json_eq '.name' "NovaFest Lagos 2027" "$UPDATED_EVENT_JSON" "event name update is queryable"
+assert_json_eq '.description' "Updated end-to-end lifecycle description" "$UPDATED_EVENT_JSON" \
+    "event description update is queryable"
+assert_json_eq '.venue' "Eko Convention Centre" "$UPDATED_EVENT_JSON" "event venue update is queryable"
+assert_error "$ERR_EMPTY_NAME" "update_event_details rejects an empty name" "$ORGANIZER_KEY" \
+    update_event_details --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --name "" --description "Valid description" --venue "Valid venue" --date_unix "$EVENT_DATE"
+assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot update event details" "$SPONSOR_KEY" \
+    update_event_details --organizer "$SPONSOR" --event_id "$EVENT_ID" \
+    --name "Not allowed" --description "Not allowed" --venue "Not allowed" --date_unix "$EVENT_DATE"
+
+assert_eq "100" "$(call get_tier_availability --event_id "$EVENT_ID" --tier_index 0 | tr -d '"')" \
+    "tier 0 initially has 100 tickets available"
+assert_error "$ERR_INVALID_TIER" "get_tier_availability rejects an invalid tier" "$ORGANIZER_KEY" \
+    get_tier_availability --event_id "$EVENT_ID" --tier_index 999
+
 # ─── 7. Ticket sales ──────────────────────────────────────────────────────────
 
 step "Ticket sales"
@@ -370,6 +435,10 @@ TICKET1=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_I
 assert_eq "1" "$TICKET1" "buy_ticket (VIP) returns ticket 1"
 
 assert_eq "2" "$(call ticket_count --event_id "$EVENT_ID")" "ticket_count is 2"
+assert_eq "99" "$(call get_tier_availability --event_id "$EVENT_ID" --tier_index 0 | tr -d '"')" \
+    "tier 0 availability decreases after one sale"
+assert_eq "9" "$(call get_tier_availability --event_id "$EVENT_ID" --tier_index 1 | tr -d '"')" \
+    "tier 1 availability decreases after one sale"
 
 TICKET_JSON=$(call get_ticket --event_id "$EVENT_ID" --ticket_id "$TICKET0")
 assert_json_eq '.owner'      "$ATTENDEE" "$TICKET_JSON" "ticket 0 is owned by the attendee"
@@ -401,6 +470,56 @@ tx "$ATTENDEE_KEY" transfer_ticket --from "$ATTENDEE" --event_id "$EVENT_ID" \
 assert_json_eq '.owner' "$WORKER" \
     "$(call get_ticket --event_id "$EVENT_ID" --ticket_id "$TICKET1")" \
     "ticket 1 transferred to the new owner"
+
+# Resale rules, paid resale, and a zero-price free transfer.
+RESALE_MAX_PRICE=50000000
+RESALE_PRICE=20000000
+RESALE_ROYALTY_BPS=1000
+RESALE_ROYALTY=$((RESALE_PRICE * RESALE_ROYALTY_BPS / 10000))
+RESALE_SELLER_AMOUNT=$((RESALE_PRICE - RESALE_ROYALTY))
+
+assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot configure resale rules" "$SPONSOR_KEY" \
+    set_resale_rules --organizer "$SPONSOR" --event_id "$EVENT_ID" \
+    --max_price "$RESALE_MAX_PRICE" --royalty_bps "$RESALE_ROYALTY_BPS"
+assert_error "$ERR_INVALID_MAX_RESALE_PRICE" "resale rules reject a non-positive maximum" "$ORGANIZER_KEY" \
+    set_resale_rules --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --max_price 0 --royalty_bps "$RESALE_ROYALTY_BPS"
+assert_error "$ERR_INVALID_ROYALTY_BPS" "resale rules reject royalty above 100 percent" "$ORGANIZER_KEY" \
+    set_resale_rules --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --max_price "$RESALE_MAX_PRICE" --royalty_bps 10001
+tx "$ORGANIZER_KEY" set_resale_rules --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --max_price "$RESALE_MAX_PRICE" --royalty_bps "$RESALE_ROYALTY_BPS" >/dev/null
+RULES_JSON=$(call get_resale_rules --event_id "$EVENT_ID")
+assert_json_eq '.max_price' "$RESALE_MAX_PRICE" "$RULES_JSON" "configured resale maximum round-trips"
+assert_json_eq '.royalty_bps' "$RESALE_ROYALTY_BPS" "$RULES_JSON" "configured royalty basis points round-trips"
+
+WORKER_TOKEN_BEFORE=$(token_balance "$WORKER")
+ORGANIZER_TOKEN_BEFORE=$(token_balance "$ORGANIZER")
+tx "$WORKER_KEY" resell_ticket --from "$WORKER" --event_id "$EVENT_ID" \
+    --ticket_id "$TICKET1" --to "$SPONSOR" --price "$RESALE_PRICE" >/dev/null
+assert_json_eq '.owner' "$SPONSOR" \
+    "$(call get_ticket --event_id "$EVENT_ID" --ticket_id "$TICKET1")" \
+    "paid resale transfers ticket ownership to the buyer"
+assert_eq "$RESALE_SELLER_AMOUNT" "$(( $(token_balance "$WORKER") - WORKER_TOKEN_BEFORE ))" \
+    "paid resale sends the seller amount minus royalty"
+assert_eq "$RESALE_ROYALTY" "$(( $(token_balance "$ORGANIZER") - ORGANIZER_TOKEN_BEFORE ))" \
+    "paid resale sends the expected royalty to the organizer"
+ROYALTIES_JSON=$(call get_royalties --event_id "$EVENT_ID")
+assert_json_eq 'length' "1" "$ROYALTIES_JSON" "paid resale records one royalty"
+assert_json_eq '.[0].ticket_id' "$TICKET1" "$ROYALTIES_JSON" "royalty references the resold ticket"
+assert_json_eq '.[0].amount' "$RESALE_ROYALTY" "$ROYALTIES_JSON" "royalty record has the rounded amount"
+
+ROYALTIES_BEFORE_FREE=$(call get_royalties --event_id "$EVENT_ID" | jq 'length')
+tx "$SPONSOR_KEY" resell_ticket --from "$SPONSOR" --event_id "$EVENT_ID" \
+    --ticket_id "$TICKET1" --to "$ATTENDEE" --price 0 >/dev/null
+assert_json_eq '.owner' "$ATTENDEE" \
+    "$(call get_ticket --event_id "$EVENT_ID" --ticket_id "$TICKET1")" \
+    "zero-price resale transfers ownership without a purchase"
+assert_eq "$ROYALTIES_BEFORE_FREE" "$(call get_royalties --event_id "$EVENT_ID" | jq 'length')" \
+    "zero-price resale does not record a positive-price royalty"
+assert_error "$ERR_RESALE_PRICE_EXCEEDS_CAP" "paid resale rejects a price above the configured maximum" "$WORKER_KEY" \
+    resell_ticket --from "$WORKER" --event_id "$EVENT_ID" --ticket_id "$TICKET1" \
+    --to "$SPONSOR" --price "$((RESALE_MAX_PRICE + 1))"
 
 assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot check in a ticket" "$SPONSOR_KEY" \
     redeem_ticket --organizer "$SPONSOR" --event_id "$EVENT_ID" --ticket_id "$TICKET0"
@@ -465,6 +584,49 @@ WORKER_BAL_AFTER=$(token_balance "$WORKER")
 assert_eq "$PAYOUT_AMOUNT" "$((WORKER_BAL_AFTER - WORKER_BAL_BEFORE))" \
     "worker actually received the funds"
 
+# ─── Batched payouts and sponsor revenue claims ──────────────────────────────
+
+step "Batched payouts and sponsor revenue"
+
+BATCH_AMOUNT_A=5000000
+BATCH_AMOUNT_B=7000000
+ATTENDEE_BAL_BEFORE_BATCH=$(token_balance "$ATTENDEE")
+WORKER_BAL_BEFORE_BATCH=$(token_balance "$WORKER")
+BATCH_TOTAL=$(tx "$ORGANIZER_KEY" batch_payout \
+    --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --recipients "[${ATTENDEE},${WORKER}]" \
+    --amounts "[${BATCH_AMOUNT_A},${BATCH_AMOUNT_B}]")
+assert_eq "$((BATCH_AMOUNT_A + BATCH_AMOUNT_B))" "$BATCH_TOTAL" \
+    "batch_payout returns the summed successful payout"
+assert_eq "$BATCH_AMOUNT_A" "$(( $(token_balance "$ATTENDEE") - ATTENDEE_BAL_BEFORE_BATCH ))" \
+    "batch payout pays the first recipient"
+assert_eq "$BATCH_AMOUNT_B" "$(( $(token_balance "$WORKER") - WORKER_BAL_BEFORE_BATCH ))" \
+    "batch payout pays the second recipient"
+BATCH_BALANCE_BEFORE_FAILED=$(call get_balance --event_id "$EVENT_ID")
+BATCH_PAYOUTS_BEFORE_FAILED=$(call get_payouts --event_id "$EVENT_ID")
+assert_error "$ERR_BATCH_LENGTH_MISMATCH" "batch_payout rejects mismatched recipient and amount lists" "$ORGANIZER_KEY" \
+    batch_payout --organizer "$ORGANIZER" --event_id "$EVENT_ID" \
+    --recipients "[${ATTENDEE},${WORKER}]" --amounts "[${BATCH_AMOUNT_A}]"
+assert_error "$ERR_UNAUTHORIZED" "non-organizer cannot batch payout" "$SPONSOR_KEY" \
+    batch_payout --organizer "$SPONSOR" --event_id "$EVENT_ID" \
+    --recipients "[${ATTENDEE}]" --amounts "[${BATCH_AMOUNT_A}]"
+assert_eq "$BATCH_BALANCE_BEFORE_FAILED" "$(call get_balance --event_id "$EVENT_ID")" \
+    "failed batch calls leave the event balance unchanged"
+assert_eq "$BATCH_PAYOUTS_BEFORE_FAILED" "$(call get_payouts --event_id "$EVENT_ID")" \
+    "failed batch calls leave the payout ledger unchanged"
+
+SPONSOR_BAL_BEFORE_CLAIM=$(token_balance "$SPONSOR")
+SPONSOR_CLAIM=$(tx "$SPONSOR_KEY" claim_sponsor_revenue \
+    --sponsor "$SPONSOR" --event_id "$EVENT_ID")
+assert_eq "$SALES_TOTAL" "$SPONSOR_CLAIM" \
+    "sole sponsor claims the full ticket-revenue share"
+assert_eq "$SALES_TOTAL" "$(( $(token_balance "$SPONSOR") - SPONSOR_BAL_BEFORE_CLAIM ))" \
+    "sponsor claim moves the claimed revenue"
+assert_error "$ERR_ALREADY_REFUNDED" "a sponsor cannot claim ticket revenue twice" "$SPONSOR_KEY" \
+    claim_sponsor_revenue --sponsor "$SPONSOR" --event_id "$EVENT_ID"
+assert_error "$ERR_NO_REFUND_DUE" "an ineligible sponsor cannot claim revenue" "$WORKER_KEY" \
+    claim_sponsor_revenue --sponsor "$WORKER" --event_id "$EVENT_ID"
+
 # ─── 11. Cancellation & refunds ───────────────────────────────────────────────
 
 step "Cancellation & refunds"
@@ -480,6 +642,23 @@ EVENT_ID2=$(tx "$ORGANIZER_KEY" create_event \
     --date_unix "$EVENT_DATE" \
     --funding_goal "$FUNDING_GOAL" \
     --tiers "$TIERS2")
+
+ORGANIZER_LISTINGS=$(call get_events_by_organizer --organizer "$ORGANIZER")
+assert_json_eq 'length' "2" "$ORGANIZER_LISTINGS" "organizer listing contains both lifecycle events"
+assert_json_eq '.[0]' "$EVENT_ID" "$ORGANIZER_LISTINGS" "organizer listing starts with event 0"
+assert_json_eq '.[1]' "$EVENT_ID2" "$ORGANIZER_LISTINGS" "organizer listing includes the second event"
+
+PAGE_ONE=$(call get_events_by_org_paged --organizer "$ORGANIZER" --offset 0 --limit 1)
+PAGE_TWO=$(call get_events_by_org_paged --organizer "$ORGANIZER" --offset 1 --limit 1)
+assert_json_eq '.[0]' "$EVENT_ID" "$PAGE_ONE" "organizer first page has one record"
+assert_json_eq '.[0]' "$EVENT_ID2" "$PAGE_TWO" "organizer second page uses the requested offset"
+assert_json_eq '.[0]' "$EVENT_ID" \
+    "$(call get_organizer_events_by_status --organizer "$ORGANIZER" --status Ended)" \
+    "organizer status listing includes the ended event"
+assert_eq "[]" "$(call get_events_by_org_paged --organizer "$ORGANIZER" --offset 999 --limit 10)" \
+    "organizer pagination is empty beyond the end"
+assert_eq "[]" "$(call get_events_by_organizer --organizer "$WORKER")" \
+    "organizer listing is empty for an address without events"
 
 CTICKET_LIVE=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID2" --tier_index 0)
 CTICKET_BATCH_A=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID2" --tier_index 0)
@@ -502,6 +681,11 @@ assert_error "$ERR_EVENT_NOT_CANCELLED" "claim_ticket_refund rejected before can
 tx "$ORGANIZER_KEY" cancel_event --organizer "$ORGANIZER" --event_id "$EVENT_ID2" >/dev/null
 assert_json_eq '.status' "Cancelled" "$(call get_event --event_id "$EVENT_ID2")" \
     "event 2 status is Cancelled"
+assert_json_eq '.[0]' "$EVENT_ID2" \
+    "$(call get_org_events_by_status_paged --organizer "$ORGANIZER" --status Cancelled --offset 0 --limit 1)" \
+    "paginated organizer status listing includes the cancelled event"
+assert_eq "false" "$(call is_event_paused --event_id "$EVENT_ID2" | tr -d '"')" \
+    "event-specific pause for event 1 does not affect event 2"
 
 # cancel_event is pull-based: it moves nothing. The full pre-cancellation
 # balance must still be sitting in the contract until each refund is claimed.

@@ -11,6 +11,13 @@
 #
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+# shellcheck source=scripts/lib.sh
+# shellcheck disable=SC1091 # The shared helper path is resolved from SCRIPT_DIR.
+source "$SCRIPT_DIR/lib.sh"
+
 # ─── Default Configuration ───────────────────────────────────────────────────
 
 NETWORK="testnet"
@@ -64,10 +71,13 @@ USAGE_EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -s|--source)
+            [[ $# -ge 2 ]] || { error "Missing value for $1"; exit 2; }
             SOURCE_KEY="$2"; shift 2 ;;
         -a|--admin)
+            [[ $# -ge 2 ]] || { error "Missing value for $1"; exit 2; }
             ADMIN_ADDR="$2"; shift 2 ;;
         -t|--token)
+            [[ $# -ge 2 ]] || { error "Missing value for $1"; exit 2; }
             TOKEN_ADDR="$2"; shift 2 ;;
         --skip-build)
             SKIP_BUILD=1; shift ;;
@@ -87,6 +97,12 @@ if ! command -v stellar &>/dev/null && ! command -v soroban &>/dev/null; then
     error "Install via: cargo install --locked stellar-cli --features opt"
     exit 1
 fi
+for tool in jq python3; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        error "Required tool '$tool' is not found in PATH."
+        exit 1
+    fi
+done
 CLI_BIN="$(command -v stellar || command -v soroban)"
 info "Using CLI binary: $CLI_BIN"
 
@@ -105,6 +121,48 @@ info "Network:      $NETWORK"
 info "Source Key:   $SOURCE_KEY"
 info "Admin Addr:   $ADMIN_ADDR"
 info "Token Addr:   $TOKEN_ADDR"
+
+# ─── Read-back Verification ──────────────────────────────────────────────────
+
+verify_query_scalar() {
+    local label="$1"
+    local expected="$2"
+    local method="$3"
+    shift 3
+    local output actual
+
+    if ! output="$("$CLI_BIN" contract invoke \
+        --id "$CONTRACT_ID" \
+        --network "$NETWORK" \
+        --source "$SOURCE_KEY" \
+        --send=no \
+        -- "$method" "$@" 2>&1)"; then
+        error "$label read-back query failed."
+        printf '%s\n' "$output" >&2
+        exit 1
+    fi
+
+    if ! actual="$(printf '%s' "$output" | jq -er '
+        if type == "string" then .
+        elif type == "number" then tostring
+        else empty
+        end
+    ')"; then
+        error "$label read-back returned missing or malformed output (got: '$output')."
+        exit 1
+    fi
+
+    if [[ -z "$actual" ]]; then
+        error "$label read-back returned an empty value."
+        exit 1
+    fi
+    if [[ "$actual" != "$expected" ]]; then
+        error "$label mismatch: expected '$expected', actual '$actual'."
+        exit 1
+    fi
+
+    success "$label verified: $actual"
+}
 
 # ─── 1. Build WASM ────────────────────────────────────────────────────────────
 
@@ -137,7 +195,7 @@ if [[ "$CONTRACT_ID" != C* ]]; then
     exit 1
 fi
 
-success "Contract deployed successfully!"
+info "Contract deployed: $CONTRACT_ID"
 
 # ─── 3. Initialize Contract ───────────────────────────────────────────────────
 
@@ -151,9 +209,35 @@ step "Initializing contract (admin: $ADMIN_ADDR, token: $TOKEN_ADDR)"
     --admin "$ADMIN_ADDR" \
     --token "$TOKEN_ADDR"
 
-success "Contract initialized successfully!"
+info "Contract initialized"
 
-# ─── 4. Output Summary ────────────────────────────────────────────────────────
+# ─── 4. Verify Initialized State ─────────────────────────────────────────────
+
+step "Verifying deployed contract configuration"
+
+if [[ -z "$ADMIN_ADDR" || "$ADMIN_ADDR" != G* || ${#ADMIN_ADDR} -ne 56 ]]; then
+    error "Configured admin address is missing or malformed: '$ADMIN_ADDR'."
+    exit 1
+fi
+if [[ -z "$TOKEN_ADDR" || "$TOKEN_ADDR" != C* || ${#TOKEN_ADDR} -ne 56 ]]; then
+    error "Configured token address is missing or malformed: '$TOKEN_ADDR'."
+    exit 1
+fi
+
+verify_query_scalar "Admin configuration" "$ADMIN_ADDR" get_admin
+verify_query_scalar "Token configuration" "$TOKEN_ADDR" get_token
+
+if ! EXPECTED_VERSION="$(read_contract_version "$REPO_ROOT/Cargo.toml")"; then
+    error "Could not read the authoritative contract version from Cargo.toml."
+    exit 1
+fi
+if [[ -z "$EXPECTED_VERSION" ]]; then
+    error "Cargo.toml package version is empty."
+    exit 1
+fi
+verify_query_scalar "Contract version" "$EXPECTED_VERSION" get_contract_version
+
+# ─── 5. Output Summary ────────────────────────────────────────────────────────
 
 printf '\n%s==========================================================%s\n' "$BOLD$CYAN" "$RESET"
 printf '%s🎉 NovaEvents Deployment Summary%s\n' "$BOLD$GREEN" "$RESET"
