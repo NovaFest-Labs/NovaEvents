@@ -193,6 +193,61 @@ Output is written to `sdk/dist/`.
 
 ---
 
+## Testing
+
+```bash
+# Run unit tests
+npm test
+
+# Run tests in watch mode
+npm run test:watch
+
+# Run end-to-end smoke test (requires deployed contract)
+npm run test:e2e
+```
+
+### Unit Tests
+
+The SDK includes unit tests for all XDR encoding and decoding helpers:
+
+- `addressToScVal` - Address encoding
+- `tierInputToScVal` / `tierInputsToScVal` - Tier input encoding
+- `eventStatusToScVal` - Status encoding
+- `scValToEvent` - Event decoding
+- `scValToTicketTier` - Ticket tier decoding
+- `scValToTicket` - Ticket decoding
+- `scValToSponsorship` - Sponsorship decoding
+- `scValToPayout` - Payout decoding
+- `scValToRoyalty` - Royalty decoding
+- `scValToResaleRules` - Resale rules decoding
+- `scValToEventSummary` - Event summary decoding (includes invariant verification)
+- `scValToContractLimits` - Contract limits decoding
+
+### End-to-End Smoke Test
+
+The E2E test performs a write (create_event) and read (get_event) against a live contract. To run it:
+
+```bash
+# From the project root
+./sdk/scripts/smoke-test.sh [local|testnet]
+```
+
+Prerequisites:
+- Docker daemon running (for local sandbox)
+- Stellar CLI installed
+- Built WASM at `target/wasm32v1-none/release/nova_events.wasm`
+
+The script:
+1. Starts a local Soroban sandbox (if using local)
+2. Deploys the contract
+3. Initializes it
+4. Runs the E2E tests
+5. Cleans up
+
+Use `--keep-sandbox` as the second argument to leave the sandbox running for debugging.
+
+---
+
 ## Regenerating bindings
 
 If the contract is redeployed or the ABI changes, regenerate with:

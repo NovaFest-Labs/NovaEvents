@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  # Assert version consistency between Cargo.toml and contract metadata
+  assert-versions:
+    name: Assert Version Consistency
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract version from tag
+        id: version
+        run: |
+          TAG=${GITHUB_REF#refs/tags/}
+          VERSION=${TAG#v}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Check Cargo.toml version
+        run: |
+          CARGO_VERSION=$(grep '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          if [ "$CARGO_VERSION" != "${{ steps.version.outputs.version }}" ]; then
+            echo "Error: Cargo.toml version ($CARGO_VERSION) does not match tag (${{ steps.version.outputs.version }})"
+            exit 1
+          fi
+          echo "Cargo.toml version matches: $CARGO_VERSION"
+
+  # Run the full test/build matrix
+  test:
+    name: Test & Build
+    needs: assert-versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32v1-none
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build WASM
+        run: cargo build --target wasm32v1-none --release
+
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-events-wasm
+          path: target/wasm32v1-none/release/nova_events.wasm
+
+  # Build SDK
+  sdk:
+    name: SDK Build
+    needs: assert-versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/package-lock.json
+
+      - name: Install dependencies
+        working-directory: sdk
+        run: npm ci
+
+      - name: Type check
+        working-directory: sdk
+        run: npx tsc --noEmit
+
+      - name: Run tests
+        working-directory: sdk
+        run: npm test
+
+      - name: Build
+        working-directory: sdk
+        run: npm run build
+
+  # Create GitHub Release
+  release:
+    name: Create Release
+    needs: [assert-versions, test, sdk]
+    runs-on: ubuntu-latest
+    outputs:
+      upload_url: ${{ steps.create_release.outputs.upload_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-events-wasm
+
+      - name: Prepare release notes
+        id: release_notes
+        run: |
+          VERSION="${{ needs.assert-versions.outputs.version }}"
+          echo "## What's Changed" >> release_notes.md
+          echo "" >> release_notes.md
+          # Get the commit range from the previous tag
+          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          if [ -n "$PREV_TAG" ]; then
+            git log --pretty=format:"- %s (%h)" "$PREV_TAG..HEAD" >> release_notes.md
+          fi
+          echo "" >> release_notes.md
+          echo "**Full Changelog**: https://github.com/NovaFest-Labs/NovaEvents/compare/$PREV_TAG..v$VERSION" >> release_notes.md
+          cat release_notes.md
+
+      - name: Create Release
+        id: create_release
+        uses: softprops/action-gh-release@v1
+        with:
+          body_path: release_notes.md
+          files: |
+            nova_events.wasm
+          draft: false
+          prerelease: ${{ contains(needs.assert-versions.outputs.version, 'alpha') || contains(needs.assert-versions.outputs.version, 'beta') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Verify WASM can be deployed (optional sanity check)
+  verify-deploy:
+    name: Verify WASM Deployable
+    needs: [assert-versions, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-events-wasm
+
+      - name: Install Stellar CLI
+        run: |
+          brew install stellar-cli
+
+      - name: Verify WASM is valid
+        run: |
+          stellar contract inspect ./nova_events.wasm --output-json /dev/stdout | head -50

@@ -12,7 +12,10 @@
     }
   },
   "scripts": {
-    "build": "tsup src/index.ts --format cjs,esm --dts --clean"
+    "build": "tsup src/index.ts --format cjs,esm --dts --clean",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "vitest run src/index.e2e.test.ts"
   },
   "keywords": ["stellar", "soroban", "novaevents", "sdk"],
   "license": "MIT",
@@ -21,6 +24,7 @@
   },
   "devDependencies": {
     "tsup": "^8.0.0",
-    "typescript": "^5.4.0"
+    "typescript": "^5.4.0",
+    "vitest": "^2.0.0"
   }
 }

@@ -36,7 +36,7 @@ jobs:
         run: cargo build --target wasm32v1-none --release
 
   sdk:
-    name: SDK Type Check & Build
+    name: SDK Type Check, Test & Build
     runs-on: ubuntu-latest
 
     steps:
@@ -56,6 +56,10 @@ jobs:
       - name: Type check
         working-directory: sdk
         run: npx tsc --noEmit
+
+      - name: Run tests
+        working-directory: sdk
+        run: npm test
 
       - name: Build
         working-directory: sdk

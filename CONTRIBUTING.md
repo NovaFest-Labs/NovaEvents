@@ -27,6 +27,8 @@ If you want to work on something that isn't in the issues, open an issue first a
 
 ### Format
 
+This project uses stable Rust. Run formatting with:
+
 ```bash
 cargo fmt
 ```
@@ -127,6 +129,57 @@ correctly excluded from refunds, that double-claiming is rejected, and that
 `get_event_summary`'s audited invariant
 (`total_collected == total_paid_out + refunded_total + balance`) still holds
 afterward.
+
+## Tag-and-release procedure
+
+This project uses automated releases triggered by git tags. When a tag matching `v*` is pushed, the release workflow runs the full test/build matrix, builds the WASM artifact, and creates a GitHub release with the artifact attached.
+
+### Version requirements
+
+The following versions must agree, or the workflow will fail:
+
+1. **Git tag version** — e.g., `v1.2.0`
+2. **Cargo.toml version** — the `version` field in `Cargo.toml`
+
+### Creating a release
+
+1. **Update version in Cargo.toml:**
+   ```bash
+   # Edit Cargo.toml to bump the version
+   vim Cargo.toml
+   ```
+
+2. **Run the E2E lifecycle test to verify the contract works:**
+   ```bash
+   ./scripts/e2e_lifecycle.sh --network testnet
+   ```
+
+3. **Commit the version bump:**
+   ```bash
+   git add Cargo.toml
+   git commit -m "Bump version to X.Y.Z"
+   ```
+
+4. **Create and push the tag:**
+   ```bash
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+
+   This triggers the release workflow which:
+   - Asserts version consistency between the tag and Cargo.toml
+   - Runs format, clippy, tests, and builds
+   - Builds the WASM artifact
+   - Builds and tests the SDK
+   - Creates a GitHub release with the WASM attached
+   - Records the commit hash in the release
+
+### Release artifacts
+
+Each release includes:
+- `nova_events.wasm` — The compiled smart contract
+
+The release workflow verifies the WASM is deployable by inspecting its interface.
 
 ## Making a contribution
 
