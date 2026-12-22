@@ -79,10 +79,12 @@ catch deployment- or ABI-level breakage.
 through a full event lifecycle using only the Stellar CLI and RPC:
 
 ```
-deploy -> initialize -> create_event -> buy_ticket -> transfer_ticket
-       -> redeem_ticket -> sponsor_event -> end_event -> payout
+deploy -> initialize -> get_contract_version/get_limits -> create_event
+       -> bump_event_ttl -> buy_ticket -> transfer_ticket -> redeem_ticket
+       -> sponsor_event -> end_event -> payout
        -> create_event -> cancel_event -> claim_ticket_refund
-       -> claim_sponsorship_refund
+       -> batch_claim_ticket_refunds -> claim_sponsorship_refund
+       -> propose_admin -> accept_admin
 ```
 
 At every stage it asserts both the happy path and the expected `#[contracterror]`
