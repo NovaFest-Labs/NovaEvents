@@ -16,3 +16,4 @@ Closes #
 - [ ] `cargo fmt --all -- --check` passes
 - [ ] `cargo clippy --all-targets -- -D warnings` passes
 - [ ] `cargo test` passes
+- [ ] `cargo build --target wasm32v1-none --release` passes

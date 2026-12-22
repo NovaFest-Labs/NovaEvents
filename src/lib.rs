@@ -5,7 +5,8 @@ use soroban_sdk::{
     token::Client as TokenClient, Address, Env, String, Symbol, Vec,
 };
 
-const CONTRACT_VERSION: &str = "1.1.0";
+/// Derived from Cargo.toml so the on-chain version and crate version stay in sync.
+const CONTRACT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 contractmeta!(
     key = "Description",

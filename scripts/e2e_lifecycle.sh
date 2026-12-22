@@ -5,10 +5,12 @@
 # Drives the deployed contract through a full, realistic event lifecycle using
 # only the Stellar CLI and RPC:
 #
-#   deploy -> initialize -> create_event -> buy_ticket -> transfer_ticket
+#   deploy -> initialize -> get_contract_version/get_limits -> create_event
+#          -> bump_event_ttl -> buy_ticket -> transfer_ticket
 #          -> redeem_ticket -> sponsor_event -> end_event -> payout
 #          -> create_event -> cancel_event -> claim_ticket_refund
-#          -> claim_sponsorship_refund
+#          -> batch_claim_ticket_refunds -> claim_sponsorship_refund
+#          -> propose_admin -> accept_admin
 #
 # Unlike `cargo test`, which runs against an in-process `Env::default()`, this
 # exercises the real serialization, auth, and cross-contract token path, so it
@@ -45,6 +47,7 @@ readonly ERR_ALREADY_REDEEMED=8
 readonly ERR_INVALID_RECIPIENT=26
 readonly ERR_EVENT_NOT_CANCELLED=35
 readonly ERR_ALREADY_REFUNDED=36
+readonly ERR_NO_PENDING_ADMIN_PROPOSAL=41
 
 # ─── Output helpers ───────────────────────────────────────────────────────────
 
@@ -298,6 +301,18 @@ pass "initialize accepted"
 assert_eq "$ORGANIZER" "$(call get_admin | tr -d '"')" "get_admin returns the admin"
 assert_eq "$TOKEN_ID"  "$(call get_token | tr -d '"')" "get_token returns the token"
 
+assert_eq "1.1.0" "$(call get_contract_version | tr -d '"')" \
+    "get_contract_version returns the contract version"
+LIMITS_JSON=$(call get_limits)
+assert_json_eq '.max_tiers'                  "20"   "$LIMITS_JSON" "get_limits reports max_tiers"
+assert_json_eq '.max_sponsorships'           "100"  "$LIMITS_JSON" "get_limits reports max_sponsorships"
+assert_json_eq '.max_payouts'                "100"  "$LIMITS_JSON" "get_limits reports max_payouts"
+assert_json_eq '.max_royalties'              "800"  "$LIMITS_JSON" "get_limits reports max_royalties"
+assert_json_eq '.max_events_per_organizer'   "1000" "$LIMITS_JSON" "get_limits reports max_events_per_organizer"
+assert_json_eq '.max_name_len'               "100"  "$LIMITS_JSON" "get_limits reports max_name_len"
+assert_json_eq '.max_description_len'        "2000" "$LIMITS_JSON" "get_limits reports max_description_len"
+assert_json_eq '.max_venue_len'              "200"  "$LIMITS_JSON" "get_limits reports max_venue_len"
+
 # A second initialize must be rejected — the one-time-setup guard survives the
 # real deploy path, not just the unit-test env.
 assert_error 1 "initialize is not repeatable" "$ORGANIZER_KEY" \
@@ -328,6 +343,13 @@ EVENT_JSON=$(call get_event --event_id "$EVENT_ID")
 assert_json_eq '.status'    "Active"     "$EVENT_JSON" "event status is Active"
 assert_json_eq '.organizer' "$ORGANIZER" "$EVENT_JSON" "organizer recorded"
 assert_json_eq '.balance'   "0"          "$EVENT_JSON" "event balance starts at 0"
+
+# bump_event_ttl is permissionless and must leave the event readable.
+tx "$ORGANIZER_KEY" bump_event_ttl --event_id "$EVENT_ID" >/dev/null
+assert_json_eq '.name' "NovaFest Lagos" "$(call get_event --event_id "$EVENT_ID")" \
+    "bump_event_ttl leaves the event readable"
+assert_error "$ERR_EVENT_NOT_FOUND" "bump_event_ttl rejects a missing event" "$ORGANIZER_KEY" \
+    bump_event_ttl --event_id 999
 
 TIERS_JSON=$(call get_tiers --event_id "$EVENT_ID")
 assert_json_eq 'length'            "2"             "$TIERS_JSON" "two tiers stored"
@@ -460,6 +482,8 @@ EVENT_ID2=$(tx "$ORGANIZER_KEY" create_event \
     --tiers "$TIERS2")
 
 CTICKET_LIVE=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID2" --tier_index 0)
+CTICKET_BATCH_A=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID2" --tier_index 0)
+CTICKET_BATCH_B=$(tx "$ATTENDEE_KEY" buy_ticket --buyer "$ATTENDEE" --event_id "$EVENT_ID2" --tier_index 0)
 CTICKET_REDEEMED=$(tx "$WORKER_KEY" buy_ticket --buyer "$WORKER" --event_id "$EVENT_ID2" --tier_index 0)
 tx "$ORGANIZER_KEY" redeem_ticket --organizer "$ORGANIZER" --event_id "$EVENT_ID2" \
     --ticket_id "$CTICKET_REDEEMED" >/dev/null
@@ -467,7 +491,7 @@ tx "$ORGANIZER_KEY" redeem_ticket --organizer "$ORGANIZER" --event_id "$EVENT_ID
 tx "$SPONSOR_KEY" sponsor_event --sponsor "$SPONSOR" --event_id "$EVENT_ID2" \
     --amount "$SPONSOR_AMOUNT" >/dev/null
 
-PRE_CANCEL_COLLECTED=$((TIER0_PRICE * 2 + SPONSOR_AMOUNT))
+PRE_CANCEL_COLLECTED=$((TIER0_PRICE * 4 + SPONSOR_AMOUNT))
 assert_eq "$PRE_CANCEL_COLLECTED" "$(call get_balance --event_id "$EVENT_ID2" | tr -d '"')" \
     "event 2 balance holds both ticket sales and the sponsorship"
 
@@ -504,6 +528,28 @@ assert_error "$ERR_ALREADY_REFUNDED" "claiming the same ticket refund twice is r
     "$ATTENDEE_KEY" claim_ticket_refund --owner "$ATTENDEE" --event_id "$EVENT_ID2" \
     --ticket_id "$CTICKET_LIVE"
 
+# Batch-refund two tickets in one call and check the summed return value and
+# the contract's token balance.
+assert_eq "false" "$(call is_ticket_refunded --event_id "$EVENT_ID2" --ticket_id "$CTICKET_BATCH_A" | tr -d '"')" \
+    "batch ticket A is not refunded before the batch claim"
+assert_eq "false" "$(call is_ticket_refunded --event_id "$EVENT_ID2" --ticket_id "$CTICKET_BATCH_B" | tr -d '"')" \
+    "batch ticket B is not refunded before the batch claim"
+CONTRACT_BAL_BEFORE_BATCH=$(token_balance "$CONTRACT_ID")
+BATCH_REFUNDED=$(tx "$ATTENDEE_KEY" batch_claim_ticket_refunds --owner "$ATTENDEE" \
+    --event_id "$EVENT_ID2" --ticket_ids "[$CTICKET_BATCH_A,$CTICKET_BATCH_B]" | tr -d '"')
+CONTRACT_BAL_AFTER_BATCH=$(token_balance "$CONTRACT_ID")
+assert_eq "$((TIER0_PRICE * 2))" "$BATCH_REFUNDED" \
+    "batch_claim_ticket_refunds returns the summed refund"
+assert_eq "$((TIER0_PRICE * 2))" "$((CONTRACT_BAL_BEFORE_BATCH - CONTRACT_BAL_AFTER_BATCH))" \
+    "both batch ticket refunds actually left the contract"
+assert_eq "true" "$(call is_ticket_refunded --event_id "$EVENT_ID2" --ticket_id "$CTICKET_BATCH_A" | tr -d '"')" \
+    "batch ticket A is refunded after the batch claim"
+assert_eq "true" "$(call is_ticket_refunded --event_id "$EVENT_ID2" --ticket_id "$CTICKET_BATCH_B" | tr -d '"')" \
+    "batch ticket B is refunded after the batch claim"
+assert_error "$ERR_ALREADY_REFUNDED" "re-claiming a batch-refunded ticket is rejected" \
+    "$ATTENDEE_KEY" claim_ticket_refund --owner "$ATTENDEE" --event_id "$EVENT_ID2" \
+    --ticket_id "$CTICKET_BATCH_A"
+
 assert_error "$ERR_ALREADY_REDEEMED" "a ticket redeemed before cancellation is not refunded" \
     "$WORKER_KEY" claim_ticket_refund --owner "$WORKER" --event_id "$EVENT_ID2" \
     --ticket_id "$CTICKET_REDEEMED"
@@ -528,6 +574,27 @@ REFUNDED_TOTAL=$(printf '%s' "$SUMMARY2" | jq -r '.refunded_total')
 BALANCE2=$(printf '%s' "$SUMMARY2" | jq -r '.balance')
 assert_eq "$TOTAL_COLLECTED" "$((TOTAL_PAID_OUT + REFUNDED_TOTAL + BALANCE2))" \
     "get_event_summary's invariant holds after cancellation and refunds"
+
+# ─── 12. Two-step admin transfer ───────────────────────────────────────────────
+
+step "Two-step admin transfer"
+
+assert_error "$ERR_NO_PENDING_ADMIN_PROPOSAL" \
+    "accept_admin rejects when no proposal is pending" "$WORKER_KEY" \
+    accept_admin --proposed "$WORKER"
+
+tx "$ORGANIZER_KEY" propose_admin --current_admin "$ORGANIZER" --proposed "$WORKER" >/dev/null
+assert_error "$ERR_UNAUTHORIZED" "a non-proposed address cannot accept admin" "$SPONSOR_KEY" \
+    accept_admin --proposed "$SPONSOR"
+tx "$WORKER_KEY" accept_admin --proposed "$WORKER" >/dev/null
+assert_eq "$WORKER" "$(call get_admin | tr -d '"')" \
+    "accept_admin transfers admin to the proposed address"
+
+# Hand control back to the original admin via the same two-step path.
+tx "$WORKER_KEY" propose_admin --current_admin "$WORKER" --proposed "$ORGANIZER" >/dev/null
+tx "$ORGANIZER_KEY" accept_admin --proposed "$ORGANIZER" >/dev/null
+assert_eq "$ORGANIZER" "$(call get_admin | tr -d '"')" \
+    "admin is handed back to the organizer"
 
 # ─── Summary ──────────────────────────────────────────────────────────────────
 
