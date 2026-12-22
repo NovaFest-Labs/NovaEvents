@@ -139,6 +139,19 @@ afterward.
    entrypoint's signature, also run `scripts/e2e_lifecycle.sh --network testnet`.
 5. Open a pull request against `main`. Fill in the PR description: what changed, why, and how you tested it.
 
+## Dependencies
+
+`soroban-sdk` is declared as a caret requirement on its major version, and
+`Cargo.lock` pins the exact version that CI builds against. CI runs every Rust
+step with `--locked`, so a change that would alter resolution fails the build
+instead of silently rewriting the lockfile. Review the `Cargo.lock` diff in any
+PR that touches dependencies.
+
+Bump the SDK major only on purpose, in its own PR, and never bundled with
+feature work. Majors often change the event and storage APIs this contract
+uses, so such a PR must also pass `scripts/e2e_lifecycle.sh --network testnet`
+before merging.
+
 ## Code standards
 
 - This is a `no_std` Soroban contract. Don't introduce `std`-only dependencies.
