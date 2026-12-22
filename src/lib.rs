@@ -184,6 +184,8 @@ pub enum Error {
     /// This specific event is paused by its organizer, independent of the
     /// contract-wide pause.
     EventPaused = 43,
+    /// `batch_payout` was given a different number of recipients and amounts.
+    BatchLengthMismatch = 44,
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -463,6 +465,79 @@ fn transfer_ticket_ownership(
         .persistent()
         .set(&DataKey::Ticket(event_id, ticket_id), ticket);
     bump_ttl(env, &DataKey::Ticket(event_id, ticket_id));
+    Ok(())
+}
+
+/// Shared body of `payout` and `batch_payout`. Callers handle the pause check
+/// and `organizer.require_auth()` once, before calling this per recipient.
+fn payout_inner(
+    env: &Env,
+    organizer: &Address,
+    event_id: u32,
+    recipient: &Address,
+    amount: i128,
+) -> Result<(), Error> {
+    let mut event: Event = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Event(event_id))
+        .ok_or(Error::EventNotFound)?;
+
+    if event.organizer != *organizer {
+        return Err(Error::Unauthorized);
+    }
+    if event.status != EventStatus::Ended {
+        return Err(Error::EventNotEnded);
+    }
+    if amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if amount > event.balance {
+        return Err(Error::InsufficientBalance);
+    }
+
+    let token_addr: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Token)
+        .ok_or(Error::NotInitialized)?;
+
+    let mut payouts: Vec<Payout> = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Payouts(event_id))
+        .unwrap_or_else(|| Vec::new(env));
+    if payouts.len() >= MAX_PAYOUTS {
+        return Err(Error::TooManyPayouts);
+    }
+
+    // Deduct from event balance and persist.
+    event.balance -= amount;
+    env.storage()
+        .persistent()
+        .set(&DataKey::Event(event_id), &event);
+
+    // Record disbursement.
+    payouts.push_back(Payout {
+        recipient: recipient.clone(),
+        amount,
+    });
+    env.storage()
+        .persistent()
+        .set(&DataKey::Payouts(event_id), &payouts);
+
+    // Transfer USDC from contract to recipient.
+    TokenClient::new(env, &token_addr).transfer(
+        &env.current_contract_address(),
+        recipient,
+        &amount,
+    );
+    #[allow(deprecated)]
+    env.events().publish(
+        (Symbol::new(env, "payout_disbursed"),),
+        (event_id, recipient.clone(), amount),
+    );
+
     Ok(())
 }
 
@@ -1730,68 +1805,48 @@ impl NovaEventsContract {
         require_not_paused(&env)?;
         organizer.require_auth();
 
-        let mut event: Event = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Event(event_id))
-            .ok_or(Error::EventNotFound)?;
+        payout_inner(&env, &organizer, event_id, &recipient, amount)
+    }
 
-        if event.organizer != organizer {
-            return Err(Error::Unauthorized);
+    /// Organizer disburses USDC from an Ended event's balance to several
+    /// recipients in one call: `amounts[i]` goes to `recipients[i]`.
+    ///
+    /// Each pair is validated and recorded exactly as a separate `payout`
+    /// call would be, in order, and each counts toward the per-event
+    /// `MAX_PAYOUTS` cap.
+    ///
+    /// All-or-nothing: if any pair fails (e.g. its amount exceeds the balance
+    /// left after the earlier pairs, or it would exceed `MAX_PAYOUTS`), the
+    /// whole call fails and transaction atomicity rolls back every earlier
+    /// payout in the batch. An empty batch returns zero.
+    ///
+    /// Returns the total amount disbursed, in USDC stroops.
+    ///
+    /// Errors:
+    /// - `BatchLengthMismatch` if `recipients` and `amounts` differ in length,
+    /// - any error `payout` returns, for the first pair that fails.
+    pub fn batch_payout(
+        env: Env,
+        organizer: Address,
+        event_id: u32,
+        recipients: Vec<Address>,
+        amounts: Vec<i128>,
+    ) -> Result<i128, Error> {
+        require_not_paused(&env)?;
+        organizer.require_auth();
+
+        if recipients.len() != amounts.len() {
+            return Err(Error::BatchLengthMismatch);
         }
-        if event.status != EventStatus::Ended {
-            return Err(Error::EventNotEnded);
+
+        let mut total_paid = 0_i128;
+        for i in 0..recipients.len() {
+            let recipient = recipients.get(i).unwrap();
+            let amount = amounts.get(i).unwrap();
+            payout_inner(&env, &organizer, event_id, &recipient, amount)?;
+            total_paid = total_paid.checked_add(amount).ok_or(Error::InvalidAmount)?;
         }
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
-        }
-        if amount > event.balance {
-            return Err(Error::InsufficientBalance);
-        }
-
-        let token_addr: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Token)
-            .ok_or(Error::NotInitialized)?;
-
-        let mut payouts: Vec<Payout> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Payouts(event_id))
-            .unwrap_or_else(|| Vec::new(&env));
-        if payouts.len() >= MAX_PAYOUTS {
-            return Err(Error::TooManyPayouts);
-        }
-
-        // Deduct from event balance and persist.
-        event.balance -= amount;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Event(event_id), &event);
-
-        // Record disbursement.
-        payouts.push_back(Payout {
-            recipient: recipient.clone(),
-            amount,
-        });
-        env.storage()
-            .persistent()
-            .set(&DataKey::Payouts(event_id), &payouts);
-
-        // Transfer USDC from contract to recipient.
-        TokenClient::new(&env, &token_addr).transfer(
-            &env.current_contract_address(),
-            &recipient,
-            &amount,
-        );
-        #[allow(deprecated)]
-        env.events().publish(
-            (Symbol::new(&env, "payout_disbursed"),),
-            (event_id, recipient.clone(), amount),
-        );
-
-        Ok(())
+        Ok(total_paid)
     }
 
     /// Sponsor claims their basis-point share of ticket revenue after the

@@ -2094,6 +2094,193 @@ fn test_multiple_payouts_accumulate_in_ledger() {
     assert_eq!(token.balance(&worker_b), 2_000_000_i128);
 }
 
+// ─── Batch payout tests ───────────────────────────────────────────────────────
+
+#[test]
+fn test_batch_payout_pays_every_recipient_in_one_call() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+    let worker_c = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    // Balance: 10_000_000 (1 USDC); pay 0.3 + 0.2 + 0.1 USDC.
+    let total = client.batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a.clone(), worker_b.clone(), worker_c.clone()],
+        &vec![&env, 3_000_000_i128, 2_000_000_i128, 1_000_000_i128],
+    );
+
+    // A single organizer signature authorizes the whole batch.
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, organizer);
+
+    assert_eq!(total, 6_000_000_i128);
+    assert_eq!(client.get_balance(&event_id), 4_000_000_i128);
+
+    let payouts = client.get_payouts(&event_id);
+    assert_eq!(payouts.len(), 3);
+    assert_eq!(payouts.get(0).unwrap().recipient, worker_a);
+    assert_eq!(payouts.get(1).unwrap().recipient, worker_b);
+    assert_eq!(payouts.get(2).unwrap().recipient, worker_c);
+
+    let token = TokenClient::new(&env, &token_addr);
+    assert_eq!(token.balance(&worker_a), 3_000_000_i128);
+    assert_eq!(token.balance(&worker_b), 2_000_000_i128);
+    assert_eq!(token.balance(&worker_c), 1_000_000_i128);
+}
+
+#[test]
+fn test_batch_payout_rejects_mismatched_lengths() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a, worker_b],
+        &vec![&env, 1_000_000_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::BatchLengthMismatch)));
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+    assert_eq!(client.get_payouts(&event_id).len(), 0);
+}
+
+#[test]
+fn test_batch_payout_fails_atomically_when_balance_runs_out_partway() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    // Balance: 10_000_000. The first pair fits on its own, but the second
+    // exceeds what's left after it, so the whole batch must be rejected.
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a.clone(), worker_b.clone()],
+        &vec![&env, 6_000_000_i128, 5_000_000_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::InsufficientBalance)));
+
+    // The first, individually valid, payout was rolled back too.
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+    assert_eq!(client.get_payouts(&event_id).len(), 0);
+    let token = TokenClient::new(&env, &token_addr);
+    assert_eq!(token.balance(&worker_a), 0);
+    assert_eq!(token.balance(&worker_b), 0);
+}
+
+#[test]
+fn test_batch_payout_respects_max_payouts_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let recipient = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    for _ in 0..MAX_PAYOUTS - 1 {
+        client.payout(&organizer, &event_id, &recipient, &1_i128);
+    }
+
+    // Two more would push the ledger past the cap: the whole batch fails.
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, recipient.clone(), recipient.clone()],
+        &vec![&env, 1_i128, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::TooManyPayouts)));
+    assert_eq!(client.get_payouts(&event_id).len(), MAX_PAYOUTS - 1);
+
+    // One more fills the cap exactly, same as a single payout would.
+    client.batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(client.get_payouts(&event_id).len(), MAX_PAYOUTS);
+}
+
+#[test]
+fn test_batch_payout_applies_payout_validation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let impostor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let active_event = create_test_event(&env, &client, &organizer);
+    let result = client.try_batch_payout(
+        &organizer,
+        &active_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::EventNotEnded)));
+
+    let (ended_event, ended_organizer) = setup_ended_event(&env, &client, &token_admin);
+    let result = client.try_batch_payout(
+        &impostor,
+        &ended_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    let result = client.try_batch_payout(
+        &ended_organizer,
+        &ended_event,
+        &vec![&env, recipient.clone(), recipient.clone()],
+        &vec![&env, 1_i128, 0_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(client.get_payouts(&ended_event).len(), 0);
+
+    client.pause(&client.get_admin());
+    let result = client.try_batch_payout(
+        &ended_organizer,
+        &ended_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
+}
+
+#[test]
+fn test_batch_payout_empty_list_returns_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    let total = client.batch_payout(&organizer, &event_id, &Vec::new(&env), &Vec::new(&env));
+    assert_eq!(total, 0);
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+}
+
 #[test]
 fn test_claim_sponsor_revenue_pays_ticket_revenue_share_once_after_payout() {
     let env = Env::default();
