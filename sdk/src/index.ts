@@ -131,6 +131,21 @@ export interface EventSummary {
   royalty_total: bigint;
 }
 
+/** The contract's hardcoded public input bounds, as returned by `get_limits`. */
+export interface ContractLimits {
+  max_tiers: number;
+  max_sponsorships: number;
+  max_payouts: number;
+  max_royalties: number;
+  max_events_per_organizer: number;
+  /** Maximum event name length, in bytes. */
+  max_name_len: number;
+  /** Maximum event description length, in bytes. */
+  max_description_len: number;
+  /** Maximum event venue length, in bytes. */
+  max_venue_len: number;
+}
+
 // ─── XDR helpers ─────────────────────────────────────────────────────────────
 
 function addressToScVal(address: string): xdr.ScVal {
@@ -238,6 +253,20 @@ function scValToEventSummary(val: xdr.ScVal): EventSummary {
     balance: native["balance"] as bigint,
     refunded_total: native["refunded_total"] as bigint,
     royalty_total: native["royalty_total"] as bigint,
+  };
+}
+
+function scValToContractLimits(val: xdr.ScVal): ContractLimits {
+  const native = scValToNative(val) as Record<string, unknown>;
+  return {
+    max_tiers: native["max_tiers"] as number,
+    max_sponsorships: native["max_sponsorships"] as number,
+    max_payouts: native["max_payouts"] as number,
+    max_royalties: native["max_royalties"] as number,
+    max_events_per_organizer: native["max_events_per_organizer"] as number,
+    max_name_len: native["max_name_len"] as number,
+    max_description_len: native["max_description_len"] as number,
+    max_venue_len: native["max_venue_len"] as number,
   };
 }
 
@@ -567,6 +596,30 @@ export class NovaEventsClient {
   }
 
   /**
+   * Owner refunds several of their tickets for a Cancelled event in one
+   * transaction. All-or-nothing: if any ticket can't be refunded, none are.
+   * An empty list returns zero.
+   * @returns The total amount refunded, in USDC stroops.
+   */
+  async batch_claim_ticket_refunds(
+    owner: string,
+    event_id: number,
+    ticket_ids: number[],
+    opts: SignerOptions
+  ): Promise<bigint> {
+    const op = this.contract.call(
+      "batch_claim_ticket_refunds",
+      addressToScVal(owner),
+      nativeToScVal(event_id, { type: "u32" }),
+      xdr.ScVal.scvVec(
+        ticket_ids.map((id) => nativeToScVal(id, { type: "u32" }))
+      )
+    );
+    const result = await this.invoke(op, opts);
+    return scValToNative(result) as bigint;
+  }
+
+  /**
    * Sponsor of a Cancelled event withdraws everything they contributed,
    * summed across all their sponsorships.
    * @returns The amount refunded, in USDC stroops.
@@ -728,6 +781,32 @@ export class NovaEventsClient {
   }
 
   /**
+   * Current admin proposes `proposed` as the next admin. Nothing changes
+   * until `proposed` calls `accept_admin`.
+   */
+  async propose_admin(
+    current_admin: string,
+    proposed: string,
+    opts: SignerOptions
+  ): Promise<void> {
+    const op = this.contract.call(
+      "propose_admin",
+      addressToScVal(current_admin),
+      addressToScVal(proposed)
+    );
+    await this.invoke(op, opts);
+  }
+
+  /**
+   * The proposed admin accepts a pending `propose_admin` proposal, rotating
+   * the admin role to themselves. `opts.signer` must be `proposed`.
+   */
+  async accept_admin(proposed: string, opts: SignerOptions): Promise<void> {
+    const op = this.contract.call("accept_admin", addressToScVal(proposed));
+    await this.invoke(op, opts);
+  }
+
+  /**
    * Organizer disburses `amount` USDC from the event balance to `recipient`.
    * Only callable on an Ended event.
    */
@@ -746,6 +825,32 @@ export class NovaEventsClient {
       nativeToScVal(amount, { type: "i128" })
     );
     await this.invoke(op, opts);
+  }
+
+  /**
+   * Organizer disburses USDC from an Ended event's balance to several
+   * recipients in one transaction: `amounts[i]` goes to `recipients[i]`.
+   * All-or-nothing: if any pair fails `payout`'s checks, none are paid.
+   * @returns The total amount disbursed, in USDC stroops.
+   */
+  async batch_payout(
+    organizer: string,
+    event_id: number,
+    recipients: string[],
+    amounts: bigint[],
+    opts: SignerOptions
+  ): Promise<bigint> {
+    const op = this.contract.call(
+      "batch_payout",
+      addressToScVal(organizer),
+      nativeToScVal(event_id, { type: "u32" }),
+      xdr.ScVal.scvVec(recipients.map(addressToScVal)),
+      xdr.ScVal.scvVec(
+        amounts.map((amount) => nativeToScVal(amount, { type: "i128" }))
+      )
+    );
+    const result = await this.invoke(op, opts);
+    return scValToNative(result) as bigint;
   }
 
   /**
@@ -876,6 +981,20 @@ export class NovaEventsClient {
     const op = this.contract.call("get_admin");
     const result = await this.query(op);
     return Address.fromScVal(result).toString();
+  }
+
+  /** Returns the contract's semantic version, e.g. "1.1.0". */
+  async get_contract_version(): Promise<string> {
+    const op = this.contract.call("get_contract_version");
+    const result = await this.query(op);
+    return scValToNative(result) as string;
+  }
+
+  /** Returns the contract's hardcoded public input bounds. */
+  async get_limits(): Promise<ContractLimits> {
+    const op = this.contract.call("get_limits");
+    const result = await this.query(op);
+    return scValToContractLimits(result);
   }
 
   /** Returns whether the contract is currently paused. */

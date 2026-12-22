@@ -4,12 +4,6 @@ TypeScript bindings for the [NovaEvents](https://github.com/NovaFest-Labs/NovaEv
 
 **Contract ID (testnet):** `CABTSQOXHOOAFFWBPDIXAPAL7KKV76WFL3WLGBUH6SLJ7R2BO5YNWKFU`
 
-> ⚠️ The TypeScript client doesn't yet bind every contract entrypoint —
-> `batch_claim_ticket_refunds`, `propose_admin`, `accept_admin`,
-> `get_contract_version`, and `get_limits` are still missing (see the main
-> repo's README for the full contract API). Deploy your own with
-> `scripts/deploy-testnet.sh` if you need to exercise them directly.
-
 > **Decision:** The SDK lives at `sdk/` inside the main repo. This keeps the contract source and its bindings together, simplifying versioning and making it easy for contributors to update types when the contract ABI changes.
 
 ---
@@ -117,6 +111,7 @@ new NovaEventsClient(opts?: {
 | `end_event(organizer, event_id, opts)` | Close an event, transitioning it from Active to Ended |
 | `cancel_event(organizer, event_id, opts)` | Cancel an Active or Ended event; ticket holders and sponsors then claim their own refunds |
 | `claim_ticket_refund(owner, event_id, ticket_id, opts)` → `bigint` | Owner of a ticket for a cancelled event withdraws its tier price; returns the amount |
+| `batch_claim_ticket_refunds(owner, event_id, ticket_ids, opts)` → `bigint` | Refund several tickets for a cancelled event in one transaction (all-or-nothing); returns the total |
 | `claim_sponsorship_refund(sponsor, event_id, opts)` → `bigint` | Sponsor of a cancelled event withdraws everything they contributed; returns the amount |
 | `claim_sponsor_revenue(sponsor, event_id, opts)` → `bigint` | Sponsor claims their share of ticket revenue after the event ends |
 | `sponsor_event(sponsor, event_id, amount, opts)` | Contribute USDC to an event |
@@ -126,7 +121,10 @@ new NovaEventsClient(opts?: {
 | `pause(admin, opts)` | Halt all state-changing contract functions in an emergency |
 | `unpause(admin, opts)` | Resume normal operations after an emergency pause |
 | `set_admin(current_admin, new_admin, opts)` | Rotate the admin role (takes effect immediately) |
+| `propose_admin(current_admin, proposed, opts)` | Propose a new admin; takes effect once `proposed` calls `accept_admin` |
+| `accept_admin(proposed, opts)` | Accept a pending admin proposal, rotating the admin role to `proposed` |
 | `payout(organizer, event_id, recipient, amount, opts)` | Disburse USDC from an Ended event's balance |
+| `batch_payout(organizer, event_id, recipients, amounts, opts)` → `bigint` | Disburse to several recipients in one transaction (all-or-nothing); returns the total |
 | `bump_event_ttl(event_id, opts)` | Keeps an event's storage alive by bumping its TTL (callable by anyone) |
 
 ### Read-only methods
@@ -144,6 +142,8 @@ new NovaEventsClient(opts?: {
 | `ticket_count(event_id)` | `number` | Tickets sold for an event |
 | `get_token()` | `string` | Configured USDC token contract address |
 | `get_admin()` | `string` | Configured admin address |
+| `get_contract_version()` | `string` | The contract's semantic version |
+| `get_limits()` | `ContractLimits` | The contract's hardcoded public input bounds |
 | `is_paused()` | `boolean` | Whether the contract is currently paused |
 | `get_payouts(event_id)` | `Payout[]` | All payouts disbursed for an event |
 | `get_royalties(event_id)` | `Royalty[]` | All resale royalties recorded for an event |
@@ -171,6 +171,9 @@ interface ResaleRules { max_price: bigint; royalty_bps: number }
 interface EventSummary { ticket_revenue: bigint; sponsorship_total: bigint; total_collected: bigint;
                         total_paid_out: bigint; balance: bigint; refunded_total: bigint;
                         royalty_total: bigint }
+interface ContractLimits { max_tiers: number; max_sponsorships: number; max_payouts: number;
+                        max_royalties: number; max_events_per_organizer: number; max_name_len: number;
+                        max_description_len: number; max_venue_len: number }
 type EventStatus = "Active" | "Ended" | "Cancelled"
 ```
 

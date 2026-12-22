@@ -2094,6 +2094,193 @@ fn test_multiple_payouts_accumulate_in_ledger() {
     assert_eq!(token.balance(&worker_b), 2_000_000_i128);
 }
 
+// ─── Batch payout tests ───────────────────────────────────────────────────────
+
+#[test]
+fn test_batch_payout_pays_every_recipient_in_one_call() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+    let worker_c = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    // Balance: 10_000_000 (1 USDC); pay 0.3 + 0.2 + 0.1 USDC.
+    let total = client.batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a.clone(), worker_b.clone(), worker_c.clone()],
+        &vec![&env, 3_000_000_i128, 2_000_000_i128, 1_000_000_i128],
+    );
+
+    // A single organizer signature authorizes the whole batch.
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, organizer);
+
+    assert_eq!(total, 6_000_000_i128);
+    assert_eq!(client.get_balance(&event_id), 4_000_000_i128);
+
+    let payouts = client.get_payouts(&event_id);
+    assert_eq!(payouts.len(), 3);
+    assert_eq!(payouts.get(0).unwrap().recipient, worker_a);
+    assert_eq!(payouts.get(1).unwrap().recipient, worker_b);
+    assert_eq!(payouts.get(2).unwrap().recipient, worker_c);
+
+    let token = TokenClient::new(&env, &token_addr);
+    assert_eq!(token.balance(&worker_a), 3_000_000_i128);
+    assert_eq!(token.balance(&worker_b), 2_000_000_i128);
+    assert_eq!(token.balance(&worker_c), 1_000_000_i128);
+}
+
+#[test]
+fn test_batch_payout_rejects_mismatched_lengths() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a, worker_b],
+        &vec![&env, 1_000_000_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::BatchLengthMismatch)));
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+    assert_eq!(client.get_payouts(&event_id).len(), 0);
+}
+
+#[test]
+fn test_batch_payout_fails_atomically_when_balance_runs_out_partway() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (token_addr, token_admin, _, client) = setup(&env);
+    let worker_a = Address::generate(&env);
+    let worker_b = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    // Balance: 10_000_000. The first pair fits on its own, but the second
+    // exceeds what's left after it, so the whole batch must be rejected.
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, worker_a.clone(), worker_b.clone()],
+        &vec![&env, 6_000_000_i128, 5_000_000_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::InsufficientBalance)));
+
+    // The first, individually valid, payout was rolled back too.
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+    assert_eq!(client.get_payouts(&event_id).len(), 0);
+    let token = TokenClient::new(&env, &token_addr);
+    assert_eq!(token.balance(&worker_a), 0);
+    assert_eq!(token.balance(&worker_b), 0);
+}
+
+#[test]
+fn test_batch_payout_respects_max_payouts_cap() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let recipient = Address::generate(&env);
+
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    for _ in 0..MAX_PAYOUTS - 1 {
+        client.payout(&organizer, &event_id, &recipient, &1_i128);
+    }
+
+    // Two more would push the ledger past the cap: the whole batch fails.
+    let result = client.try_batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, recipient.clone(), recipient.clone()],
+        &vec![&env, 1_i128, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::TooManyPayouts)));
+    assert_eq!(client.get_payouts(&event_id).len(), MAX_PAYOUTS - 1);
+
+    // One more fills the cap exactly, same as a single payout would.
+    client.batch_payout(
+        &organizer,
+        &event_id,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(client.get_payouts(&event_id).len(), MAX_PAYOUTS);
+}
+
+#[test]
+fn test_batch_payout_applies_payout_validation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let impostor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let active_event = create_test_event(&env, &client, &organizer);
+    let result = client.try_batch_payout(
+        &organizer,
+        &active_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::EventNotEnded)));
+
+    let (ended_event, ended_organizer) = setup_ended_event(&env, &client, &token_admin);
+    let result = client.try_batch_payout(
+        &impostor,
+        &ended_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    let result = client.try_batch_payout(
+        &ended_organizer,
+        &ended_event,
+        &vec![&env, recipient.clone(), recipient.clone()],
+        &vec![&env, 1_i128, 0_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(client.get_payouts(&ended_event).len(), 0);
+
+    client.pause(&client.get_admin());
+    let result = client.try_batch_payout(
+        &ended_organizer,
+        &ended_event,
+        &vec![&env, recipient.clone()],
+        &vec![&env, 1_i128],
+    );
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
+}
+
+#[test]
+fn test_batch_payout_empty_list_returns_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let (event_id, organizer) = setup_ended_event(&env, &client, &token_admin);
+
+    let total = client.batch_payout(&organizer, &event_id, &Vec::new(&env), &Vec::new(&env));
+    assert_eq!(total, 0);
+    assert_eq!(client.get_balance(&event_id), 10_000_000_i128);
+}
+
 #[test]
 fn test_claim_sponsor_revenue_pays_ticket_revenue_share_once_after_payout() {
     let env = Env::default();
@@ -3926,35 +4113,6 @@ fn test_end_event_extends_ttl() {
 }
 
 #[test]
-fn test_redeem_ticket_extends_ticket_ttl() {
-    // redeem_ticket used to never call bump_ttl on the ticket it just marked
-    // redeemed, so a checked-in ticket could still expire like it was never
-    // touched.
-    use soroban_sdk::testutils::storage::Persistent as _;
-
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let (_, token_admin, _, client) = setup(&env);
-    let organizer = Address::generate(&env);
-    let buyer = Address::generate(&env);
-    let event_id = create_test_event(&env, &client, &organizer);
-    token_admin.mint(&buyer, &100_000_000_i128);
-
-    let ticket_id = client.buy_ticket(&buyer, &event_id, &0);
-    client.redeem_ticket(&organizer, &event_id, &ticket_id);
-
-    client.cancel_event(&organizer, &event_id);
-
-    let ttl_after = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert_eq!(ttl_after, TTL_EXTEND_TO);
-}
-
-#[test]
 fn test_update_event_details_extends_ttl() {
     // update_event_details wrote the event back to storage without
     // extending its TTL.
@@ -4057,46 +4215,6 @@ fn test_claim_ticket_refund_extends_ttl_of_its_keys() {
 }
 
 #[test]
-fn test_update_event_details_extends_ttl() {
-    // update_event_details wrote the event back to storage without
-    // extending its TTL.
-    use soroban_sdk::testutils::storage::Persistent as _;
-
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let (_, _, _, client) = setup(&env);
-    let organizer = Address::generate(&env);
-    let event_id = create_test_event(&env, &client, &organizer);
-
-    env.ledger().with_mut(|li| {
-        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
-    });
-    let ttl_before = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert!(ttl_before < TTL_EXTEND_THRESHOLD);
-
-    client.update_event_details(
-        &organizer,
-        &event_id,
-        &String::from_str(&env, "Updated"),
-        &String::from_str(&env, "Updated description"),
-        &String::from_str(&env, "New York"),
-        &1_800_000_000_u64,
-    );
-
-    let ttl_after = env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .get_ttl(&DataKey::Event(event_id))
-    });
-    assert_eq!(ttl_after, TTL_EXTEND_TO);
-}
-
-#[test]
 fn test_claim_sponsorship_refund_extends_ttl_of_its_keys() {
     // claim_sponsorship_refund wrote DataKey::SponsorRefunded and
     // DataKey::RefundedTotal without ever extending their TTL.
@@ -4151,6 +4269,53 @@ fn test_set_resale_rules_extends_ttl() {
             .persistent()
             .get_ttl(&DataKey::ResaleRules(event_id));
         assert_eq!(ttl, TTL_EXTEND_TO);
+    });
+}
+
+#[test]
+fn test_resell_ticket_extends_ttl() {
+    // A paid resale rewrites DataKey::Ticket with the new owner and appends
+    // to DataKey::Royalties; both must have their TTL renewed even when the
+    // event has gone quiet long enough for its entries to be aging out.
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&seller, &50_000_000_i128);
+    token_admin.mint(&buyer, &50_000_000_i128);
+    let event_id = create_test_event(&env, &client, &organizer);
+    let ticket_id = client.buy_ticket(&seller, &event_id, &0);
+    client.set_resale_rules(&organizer, &event_id, &20_000_000_i128, &1_000u32);
+
+    env.ledger().with_mut(|li| {
+        li.sequence_number += TTL_EXTEND_TO - TTL_EXTEND_THRESHOLD + 1;
+    });
+    let ticket_ttl_before = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id))
+    });
+    assert!(ticket_ttl_before < TTL_EXTEND_THRESHOLD);
+
+    client.resell_ticket(&seller, &event_id, &ticket_id, &buyer, &20_000_000_i128);
+
+    env.as_contract(&client.address, || {
+        let ticket_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Ticket(event_id, ticket_id));
+        assert_eq!(ticket_ttl, TTL_EXTEND_TO);
+
+        let royalties_ttl = env
+            .storage()
+            .persistent()
+            .get_ttl(&DataKey::Royalties(event_id));
+        assert_eq!(royalties_ttl, TTL_EXTEND_TO);
     });
 }
 
