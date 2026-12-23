@@ -120,6 +120,8 @@ new NovaEventsClient(opts?: {
 | `resell_ticket(from, event_id, ticket_id, to, price, opts)` | Transfer a ticket, paid according to the event's resale rules |
 | `pause(admin, opts)` | Halt all state-changing contract functions in an emergency |
 | `unpause(admin, opts)` | Resume normal operations after an emergency pause |
+| `pause_event(organizer, event_id, opts)` | Pause a single event, blocking purchases, sponsorships, and resales on it, independent of the contract-wide pause |
+| `unpause_event(organizer, event_id, opts)` | Resume an event paused via `pause_event` |
 | `set_admin(current_admin, new_admin, opts)` | Rotate the admin role (takes effect immediately) |
 | `propose_admin(current_admin, proposed, opts)` | Propose a new admin; takes effect once `proposed` calls `accept_admin` |
 | `accept_admin(proposed, opts)` | Accept a pending admin proposal, rotating the admin role to `proposed` |
@@ -137,6 +139,8 @@ new NovaEventsClient(opts?: {
 | `get_sponsorships(event_id)` | `Sponsorship[]` | All sponsorships for an event |
 | `get_events_by_organizer(organizer)` | `number[]` | IDs of every event created by an organizer |
 | `get_organizer_events_by_status(organizer, status)` | `number[]` | IDs of an organizer's events currently in `status` |
+| `get_events_by_org_paged(organizer, offset, limit)` | `number[]` | Page of an organizer's event IDs, up to `limit` (capped at 100) starting at `offset` |
+| `get_org_events_by_status_paged(organizer, status, offset, limit)` | `number[]` | Page of an organizer's event IDs in `status`, up to `limit` (capped at 100) starting at `offset` |
 | `get_tier_availability(event_id, tier_index)` | `number` | Number of tickets still available for a tier |
 | `event_count()` | `number` | Total number of events |
 | `ticket_count(event_id)` | `number` | Tickets sold for an event |
@@ -145,6 +149,7 @@ new NovaEventsClient(opts?: {
 | `get_contract_version()` | `string` | The contract's semantic version |
 | `get_limits()` | `ContractLimits` | The contract's hardcoded public input bounds |
 | `is_paused()` | `boolean` | Whether the contract is currently paused |
+| `is_event_paused(event_id)` | `boolean` | Whether a specific event is paused by its organizer |
 | `get_payouts(event_id)` | `Payout[]` | All payouts disbursed for an event |
 | `get_royalties(event_id)` | `Royalty[]` | All resale royalties recorded for an event |
 | `get_resale_rules(event_id)` | `ResaleRules \| null` | Configured resale rules for an event, if any |
@@ -158,9 +163,13 @@ new NovaEventsClient(opts?: {
 
 ## Types
 
+> **Maintenance note:** the Types block below restates the exported interfaces
+> from `sdk/src/index.ts` by hand. When you add or change a field or method in
+> the SDK source, update this README in the same PR so the two stay in sync.
+
 ```ts
-interface TierInput   { name: string; price: bigint; supply_cap: number }
-interface TicketTier  { name: string; price: bigint; supply_cap: number; tickets_sold: number }
+interface TierInput   { name: string; price: bigint; supply_cap: number; max_per_buyer?: number | null }
+interface TicketTier  { name: string; price: bigint; supply_cap: number; tickets_sold: number; max_per_buyer: number | null }
 interface NovaEvent   { organizer: string; name: string; description: string; venue: string;
                         date_unix: bigint; funding_goal: bigint; balance: bigint; status: EventStatus }
 interface Ticket      { event_id: number; tier_index: number; owner: string; redeemed: boolean }

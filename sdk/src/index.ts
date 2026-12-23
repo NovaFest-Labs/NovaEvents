@@ -41,6 +41,8 @@ export interface TierInput {
   /** Price in USDC stroops (1 USDC = 10_000_000). */
   price: bigint;
   supply_cap: number;
+  /** Optional cap on how many tickets one buyer may own in this tier. */
+  max_per_buyer?: number | null;
 }
 
 /** Stored state for a ticket tier, extended with live sales count. */
@@ -49,6 +51,8 @@ export interface TicketTier {
   price: bigint;
   supply_cap: number;
   tickets_sold: number;
+  /** Optional cap on how many tickets one buyer may own in this tier. */
+  max_per_buyer: number | null;
 }
 
 export type EventStatus = "Active" | "Ended" | "Cancelled";
@@ -152,6 +156,29 @@ function addressToScVal(address: string): xdr.ScVal {
   return nativeToScVal(Address.fromString(address), { type: "address" });
 }
 
+// Soroban encodes Option<T> as a Vec with zero or one element.
+function optionalU32ToScVal(value: number | null | undefined): xdr.ScVal {
+  if (value === null || value === undefined) {
+    return xdr.ScVal.scvVec([]);
+  }
+  return xdr.ScVal.scvVec([nativeToScVal(value, { type: "u32" })]);
+}
+
+function scValToOptionalU32(
+  native: Record<string, unknown>,
+  key: string
+): number | null {
+  const raw = native[key];
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const vec = raw as unknown[];
+  if (!Array.isArray(vec) || vec.length === 0) {
+    return null;
+  }
+  return vec[0] as number;
+}
+
 function tierInputToScVal(tier: TierInput): xdr.ScVal {
   return xdr.ScVal.scvMap([
     new xdr.ScMapEntry({
@@ -165,6 +192,10 @@ function tierInputToScVal(tier: TierInput): xdr.ScVal {
     new xdr.ScMapEntry({
       key: xdr.ScVal.scvSymbol("supply_cap"),
       val: nativeToScVal(tier.supply_cap, { type: "u32" }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("max_per_buyer"),
+      val: optionalU32ToScVal(tier.max_per_buyer),
     }),
   ]);
 }
@@ -198,6 +229,7 @@ function scValToTicketTier(val: xdr.ScVal): TicketTier {
     price: native["price"] as bigint,
     supply_cap: native["supply_cap"] as number,
     tickets_sold: native["tickets_sold"] as number,
+    max_per_buyer: scValToOptionalU32(native, "max_per_buyer"),
   };
 }
 
@@ -764,6 +796,40 @@ export class NovaEventsClient {
   }
 
   /**
+   * Organizer pauses a single event, blocking ticket purchases,
+   * sponsorships, and resales on that event, independent of the
+   * contract-wide pause.
+   */
+  async pause_event(
+    organizer: string,
+    event_id: number,
+    opts: SignerOptions
+  ): Promise<void> {
+    const op = this.contract.call(
+      "pause_event",
+      addressToScVal(organizer),
+      nativeToScVal(event_id, { type: "u32" })
+    );
+    await this.invoke(op, opts);
+  }
+
+  /**
+   * Organizer resumes an event paused via `pause_event`.
+   */
+  async unpause_event(
+    organizer: string,
+    event_id: number,
+    opts: SignerOptions
+  ): Promise<void> {
+    const op = this.contract.call(
+      "unpause_event",
+      addressToScVal(organizer),
+      nativeToScVal(event_id, { type: "u32" })
+    );
+    await this.invoke(op, opts);
+  }
+
+  /**
    * Current admin rotates the admin role to `new_admin`. Takes effect
    * immediately: `new_admin` does not need to accept, so double-check it.
    */
@@ -952,6 +1018,48 @@ export class NovaEventsClient {
     return scValToNative(result) as number[];
   }
 
+  /**
+   * Paginated form of `get_events_by_organizer`: returns up to `limit`
+   * (capped at 100 by the contract) event IDs starting at `offset`.
+   * An `offset` past the end returns an empty array.
+   */
+  async get_events_by_org_paged(
+    organizer: string,
+    offset: number,
+    limit: number
+  ): Promise<number[]> {
+    const op = this.contract.call(
+      "get_events_by_org_paged",
+      addressToScVal(organizer),
+      nativeToScVal(offset, { type: "u32" }),
+      nativeToScVal(limit, { type: "u32" })
+    );
+    const result = await this.query(op);
+    return scValToNative(result) as number[];
+  }
+
+  /**
+   * Paginated form of `get_organizer_events_by_status`: returns up to
+   * `limit` (capped at 100 by the contract) matching event IDs starting
+   * at `offset`. An `offset` past the end returns an empty array.
+   */
+  async get_org_events_by_status_paged(
+    organizer: string,
+    status: EventStatus,
+    offset: number,
+    limit: number
+  ): Promise<number[]> {
+    const op = this.contract.call(
+      "get_org_events_by_status_paged",
+      addressToScVal(organizer),
+      eventStatusToScVal(status),
+      nativeToScVal(offset, { type: "u32" }),
+      nativeToScVal(limit, { type: "u32" })
+    );
+    const result = await this.query(op);
+    return scValToNative(result) as number[];
+  }
+
   /** Returns the total number of events created. */
   async event_count(): Promise<number> {
     const op = this.contract.call("event_count");
@@ -1000,6 +1108,16 @@ export class NovaEventsClient {
   /** Returns whether the contract is currently paused. */
   async is_paused(): Promise<boolean> {
     const op = this.contract.call("is_paused");
+    const result = await this.query(op);
+    return scValToNative(result) as boolean;
+  }
+
+  /** Returns whether a specific event is paused by its organizer. */
+  async is_event_paused(event_id: number): Promise<boolean> {
+    const op = this.contract.call(
+      "is_event_paused",
+      nativeToScVal(event_id, { type: "u32" })
+    );
     const result = await this.query(op);
     return scValToNative(result) as boolean;
   }
