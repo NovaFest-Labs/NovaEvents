@@ -168,10 +168,17 @@ pub enum Error {
     EmptyTierName = 34,
     /// Refunds can only be claimed once the event is `Cancelled`.
     EventNotCancelled = 35,
-    /// This ticket or sponsor has already claimed its refund.
+    /// This ticket or sponsor has already claimed its refund (ticket-only path).
     AlreadyRefunded = 36,
-    /// The caller has no sponsorship on this event to refund.
+    /// The caller has no sponsorship on this event to refund (ticket-only path).
     NoRefundDue = 37,
+    /// The sponsor's revenue share has already been claimed via `claim_sponsor_revenue`.
+    RevenueAlreadyClaimed = 45,
+    /// The sponsor has no revenue share due (either total sponsorship is zero,
+    /// the sponsor never contributed, or the share computation yields zero).
+    NoRevenueDue = 46,
+    /// The organizer has withdrawn the sponsor revenue residual for this event.
+    SponsorResidualWithdrawn = 47,
     /// Event name exceeds the maximum allowed length.
     NameTooLong = 38,
     /// Event description exceeds the maximum allowed length.
@@ -346,6 +353,11 @@ pub struct EventSummary {
     /// These payments flow peer-to-peer and never touch `balance`, but are
     /// recorded here so the full financial picture of the event is visible.
     pub royalty_total: i128,
+    /// Sum of every sponsor revenue share claimed via `claim_sponsor_revenue`.
+    /// These are peer-to-peer payments (sponsor → organizer) and are tracked
+    /// in a separate ledger from organizer payouts, so sponsor claims do not
+    /// compete with organizer payouts for the `MAX_PAYOUTS` cap.
+    pub sponsor_revenue_total: i128,
 }
 
 // ─── Storage keys ─────────────────────────────────────────────────────────────
@@ -378,6 +390,14 @@ pub enum DataKey {
     ResaleRules(u32),
     /// The `Vec<Royalty>` recorded for a given event ID.
     Royalties(u32),
+    /// The `Vec<Payout>` disbursed from the event balance, read by
+    /// `get_event_summary` and enforced by `MAX_PAYOUTS`.
+    Payouts(u32),
+    /// The sponsor revenue shares claimed via `claim_sponsor_revenue`,
+    /// each entry is the basis-point share amount routed to the organizer.
+    /// This is a separate ledger from organizer payouts so that sponsor claims
+    /// do not compete with organizer payouts for the `MAX_PAYOUTS` cap.
+    SponsorRevenues(u32),
     /// Set once a cancelled event's ticket has been refunded, per (event ID, ticket ID).
     TicketRefunded(u32, u32),
     /// Number of tickets owned by an address for an event tier.
@@ -386,6 +406,8 @@ pub enum DataKey {
     SponsorRefunded(u32, Address),
     /// Set once a sponsor has claimed their ticket-revenue share.
     SponsorRevenueClaimed(u32, Address),
+    /// Whether the sponsor revenue residual for this event has been withdrawn.
+    SponsorResidualWithdrawn,
     /// Running total refunded for an event via claim_ticket_refund /
     /// claim_sponsorship_refund. Read by get_event_summary.
     RefundedTotal(u32),
@@ -460,7 +482,11 @@ fn transfer_ticket_ownership(
 ) -> Result<(), Error> {
     let from = ticket.owner.clone();
     decrement_tier_buyer_count(env, event_id, ticket, &from);
-    increment_tier_buyer_count(env, event_id, ticket.tier_index, to)?;
+    // Cap purchases only: do not increment the recipient's buyer count for
+    // transfers or resales. The max_per_buyer limit applies to tickets
+    // purchased via `buy_tickets`, not to gifts or resales. The recipient's
+    // existing count is left unchanged so a gift/resale to a recipient at their
+    // cap succeeds deliberately rather than failing with MaxPerBuyerExceeded.
     ticket.owner = to.clone();
     env.storage()
         .persistent()
@@ -1422,7 +1448,7 @@ impl NovaEventsContract {
             }
         }
         if amount == 0 {
-            return Err(Error::NoRefundDue);
+            return Err(Error::NoRevenueDue);
         }
         if amount > event.balance {
             return Err(Error::InsufficientBalance);
@@ -1481,6 +1507,12 @@ impl NovaEventsContract {
     /// resale rules for the event: resale rules cap what a *paid* resale may
     /// charge, they don't block a free gift. No USDC moves, only
     /// `ticket.owner` is updated.
+    ///
+    /// The `max_per_buyer` per-tier limit applies only to tickets purchased
+    /// via `buy_tickets`; it does not restrict free gifts or paid resales.
+    /// A transfer or resale to an address at its `max_per_buyer` cap succeeds
+    /// deliberately, since the recipient never purchased the ticket from the
+    /// contract.
     ///
     /// Rules enforced (delegated to `resell_ticket`):
     /// - `from` must be the current ticket owner and must authorize the call.
@@ -1572,6 +1604,11 @@ impl NovaEventsContract {
     ///   is transferred from `to` to `from`, minus a royalty (`royalty_bps`
     ///   of `price`) which is routed directly to the organizer and recorded
     ///   on-chain via `get_royalties`.
+    ///
+    /// The `max_per_buyer` per-tier limit applies only to tickets purchased
+    /// via `buy_tickets`; it does not restrict free gifts or paid resales.
+    /// A resale to an address at its `max_per_buyer` cap succeeds deliberately,
+    /// since the recipient never purchased the ticket from the contract.
     ///
     /// Rules enforced (shared with `transfer_ticket`):
     /// - `from` must be the current ticket owner and must authorize the call.
@@ -1871,12 +1908,12 @@ impl NovaEventsContract {
 
         let claimed_key = DataKey::SponsorRevenueClaimed(event_id, sponsor.clone());
         if env.storage().persistent().has(&claimed_key) {
-            return Err(Error::AlreadyRefunded);
+            return Err(Error::RevenueAlreadyClaimed);
         }
 
         let share = Self::get_sponsor_share(env.clone(), event_id, sponsor.clone())?;
         if share == 0 {
-            return Err(Error::NoRefundDue);
+            return Err(Error::NoRevenueDue);
         }
 
         let summary = Self::get_event_summary(env.clone(), event_id)?;
@@ -1886,20 +1923,19 @@ impl NovaEventsContract {
             .ok_or(Error::InvalidAmount)?
             / 10_000;
         if amount == 0 {
-            return Err(Error::NoRefundDue);
+            return Err(Error::NoRevenueDue);
         }
         if amount > event.balance {
             return Err(Error::InsufficientBalance);
         }
 
-        let mut payouts: Vec<Payout> = env
+        let mut revenues: Vec<i128> = env
             .storage()
             .persistent()
-            .get(&DataKey::Payouts(event_id))
+            .get(&DataKey::SponsorRevenues(event_id))
             .unwrap_or_else(|| Vec::new(&env));
-        if payouts.len() >= MAX_PAYOUTS {
-            return Err(Error::TooManyPayouts);
-        }
+        // No MAX_PAYOUTS cap on sponsor revenues — they are a separate ledger
+        // from organizer payouts. A sponsor can only claim once (checked above).
 
         event.balance -= amount;
         env.storage()
@@ -1907,15 +1943,10 @@ impl NovaEventsContract {
             .set(&DataKey::Event(event_id), &event);
         env.storage().persistent().set(&claimed_key, &true);
         bump_ttl(&env, &claimed_key);
+        bump_ttl(&env, &DataKey::SponsorRevenues(event_id));
 
-        payouts.push_back(Payout {
-            recipient: sponsor.clone(),
-            amount,
-        });
-        env.storage()
-            .persistent()
-            .set(&DataKey::Payouts(event_id), &payouts);
-        bump_ttl(&env, &DataKey::Payouts(event_id));
+        revenues.push_back(amount);
+        env.storage().persistent().set(&DataKey::SponsorRevenues(event_id), &revenues);
 
         let token_addr: Address = env
             .storage()
@@ -1934,6 +1965,72 @@ impl NovaEventsContract {
         );
 
         Ok(amount)
+    }
+
+    /// Withdraws the sponsor revenue residual from the event after all sponsor
+    /// claims have been settled.
+    ///
+    /// The residual is defined as `ticket_revenue - sponsor_revenue_total`,
+    /// where `sponsor_revenue_total` is the sum of all amounts paid out via
+    /// `claim_sponsor_revenue`. Due to truncating integer division in
+    /// `get_sponsor_share` and `claim_sponsor_revenue`, this residual is often
+    /// a small amount of stroops (dust) that would otherwise remain stuck in
+    /// the contract.
+    ///
+    /// Only the event organizer may call this function. The function reverts
+    /// if the event is not ended, if the residual is zero, or if the residual
+    /// has already been withdrawn.
+    ///
+    /// Errors:
+    /// - `EventNotEnded` if the event is not in `Ended` status.
+    /// - `NoRevenueDue` if the residual is zero (no dust to withdraw).
+    /// - `SponsorResidualWithdrawn` if the residual has already been
+    ///   withdrawn by a previous call.
+    pub fn withdraw_sponsor_residual(env: Env, organizer: Address, event_id: u32) -> Result<i128, Error> {
+        require_not_paused(&env)?;
+        organizer.require_auth();
+
+        let event: Event = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Event(event_id))
+            .ok_or(Error::EventNotFound)?;
+        if event.status != EventStatus::Ended {
+            return Err(Error::EventNotEnded);
+        }
+
+        let summary = Self::get_event_summary(env.clone(), event_id)?;
+        let residual = summary.ticket_revenue - summary.sponsor_revenue_total;
+        if residual == 0 {
+            return Err(Error::NoRevenueDue);
+        }
+
+        // Check if already withdrawn.
+        let withdrawn_key = DataKey::SponsorResidualWithdrawn;
+        if env.storage().persistent().has(&withdrawn_key) {
+            return Err(Error::SponsorResidualWithdrawn);
+        }
+
+        let token_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+        TokenClient::new(&env, &token_addr).transfer(
+            &env.current_contract_address(),
+            &organizer,
+            &residual,
+        );
+        #[allow(deprecated)]
+        env.events().publish(
+            (Symbol::new(&env, "sponsor_residual_withdrawn"),),
+            (event_id, organizer, residual),
+        );
+        // Mark the residual as withdrawn so it cannot be claimed again.
+        env.storage().persistent().set(&withdrawn_key, &true);
+        bump_ttl(&env, &withdrawn_key);
+
+        Ok(residual)
     }
 
     /// Renews `event_id`'s persistent-storage TTL (see `TTL_EXTEND_TO`), so
@@ -2375,6 +2472,17 @@ impl NovaEventsContract {
             royalty_total += royalties.get(i).unwrap().amount;
         }
 
+        let sponsor_revenues: Vec<i128> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::SponsorRevenues(event_id))
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let mut sponsor_revenue_total: i128 = 0;
+        for i in 0..sponsor_revenues.len() {
+            sponsor_revenue_total += sponsor_revenues.get(i).unwrap();
+        }
+
         let refunded_total: i128 = env
             .storage()
             .persistent()
@@ -2389,6 +2497,7 @@ impl NovaEventsContract {
             balance: event.balance,
             refunded_total,
             royalty_total,
+            sponsor_revenue_total,
         })
     }
 
