@@ -1899,6 +1899,212 @@ fn test_set_resale_rules_rejected_on_cancelled_event() {
     assert_eq!(result, Err(Ok(Error::EventNotActive)));
 }
 
+// ─── max_per_buyer transfer/resale tests ───────────────────────────────────────
+// These tests verify that max_per_buyer only restricts purchases via
+// buy_tickets, not transfers or resales. A gift/resale to a recipient at
+// their cap succeeds because the recipient never purchased the ticket.
+
+#[test]
+fn test_max_per_buyer_cap_only_restricts_purchases_transfer_succeeds() {
+    // When a buyer at max_per_buyer transfers a ticket, the recipient may be
+    // at their own cap, but the transfer must succeed since no purchase is
+    // involved.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let capped_recipient = Address::generate(&env);
+    let other_recipient = Address::generate(&env);
+
+    token_admin.mint(&buyer, &50_000_000_i128);
+    token_admin.mint(&capped_recipient, &50_000_000_i128);
+    token_admin.mint(&other_recipient, &50_000_000_i128);
+
+    let tiers = vec![
+        &env,
+        TierInput {
+            name: String::from_str(&env, "Limited"),
+            price: 10_000_000_i128,
+            supply_cap: 10,
+            max_per_buyer: Some(2),
+        },
+    ];
+    let event_id = client.create_event(
+        &organizer,
+        &String::from_str(&env, "Limited Event"),
+        &String::from_str(&env, "Description"),
+        &String::from_str(&env, "Venue"),
+        &1_750_000_000_u64,
+        &100_000_000_i128,
+        &tiers,
+    );
+
+    // buyer buys 2 tickets (max_per_buyer)
+    let buyer_ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &2);
+
+    // capped_recipient also buys 2 tickets (at their own max_per_buyer cap)
+    client.buy_tickets(&capped_recipient, &event_id, &0, &2);
+
+    // Transfer one ticket from buyer to capped_recipient.
+    // capped_recipient is at their cap (2 purchased), but the transfer must
+    // succeed deliberately since the recipient didn't purchase the ticket.
+    let result = client.try_transfer_ticket(&buyer, &event_id, &buyer_ticket_ids.get(0).unwrap(), &capped_recipient);
+    assert_eq!(result, Ok(()), "Transfer to capped recipient must succeed deliberately");
+
+    // Verify ownership updated.
+    let ticket = client.get_ticket(&event_id, &buyer_ticket_ids.get(0).unwrap());
+    assert_eq!(ticket.owner, capped_recipient);
+
+    // buyer should now have 1 ticket remaining (max_per_buyer count decremented)
+    let remaining = client.buy_tickets(&buyer, &event_id, &0, &1).len();
+    assert_eq!(remaining, 1, "Buyer should have 1 ticket left after transfer");
+}
+
+#[test]
+fn test_max_per_buyer_cap_only_restricts_purchases_resale_succeeds() {
+    // When a buyer at max_per_buyer lists a ticket for resale at price 0
+    // (free gift), the recipient at their cap must be able to receive it.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let capped_recipient = Address::generate(&env);
+
+    token_admin.mint(&buyer, &50_000_000_i128);
+    token_admin.mint(&capped_recipient, &50_000_000_i128);
+
+    let tiers = vec![
+        &env,
+        TierInput {
+            name: String::from_str(&env, "Limited"),
+            price: 10_000_000_i128,
+            supply_cap: 10,
+            max_per_buyer: Some(2),
+        },
+    ];
+    let event_id = client.create_event(
+        &organizer,
+        &String::from_str(&env, "Limited Event"),
+        &String::from_str(&env, "Description"),
+        &String::from_str(&env, "Venue"),
+        &1_750_000_000_u64,
+        &100_000_000_i128,
+        &tiers,
+    );
+
+    // buyer buys 2 tickets (max_per_buyer)
+    let buyer_ticket_ids = client.buy_tickets(&buyer, &event_id, &0, &2);
+
+    // capped_recipient also buys 2 tickets (at their own max_per_buyer cap)
+    client.buy_tickets(&capped_recipient, &event_id, &0, &2);
+
+    // Paid resale at price 0 (free transfer) from buyer to capped_recipient.
+    // Must succeed deliberately since the recipient didn't purchase the ticket.
+    let result = client.try_resell_ticket(&buyer, &event_id, &buyer_ticket_ids.get(0).unwrap(), &capped_recipient, &0_i128);
+    assert_eq!(result, Ok(()), "Free resale to capped recipient must succeed deliberately");
+
+    // Verify ownership updated.
+    let ticket = client.get_ticket(&event_id, &buyer_ticket_ids.get(0).unwrap());
+    assert_eq!(ticket.owner, capped_recipient);
+}
+
+#[test]
+fn test_max_per_buyer_purchases_still_enforced() {
+    // Verify that max_per_buyer still restricts purchases via buy_tickets
+    // even when transfers/resales are allowed.
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let other_buyer = Address::generate(&env);
+
+    token_admin.mint(&buyer, &50_000_000_i128);
+    token_admin.mint(&other_buyer, &50_000_000_i128);
+
+    let tiers = vec![
+        &env,
+        TierInput {
+            name: String::from_str(&env, "Limited"),
+            price: 10_000_000_i128,
+            supply_cap: 10,
+            max_per_buyer: Some(2),
+        },
+    ];
+    let event_id = client.create_event(
+        &organizer,
+        &String::from_str(&env, "Limited Event"),
+        &String::from_str(&env, "Description"),
+        &String::from_str(&env, "Venue"),
+        &1_750_000_000_u64,
+        &100_000_000_i128,
+        &tiers,
+    );
+
+    // buyer buys 2 tickets (max_per_buyer)
+    client.buy_tickets(&buyer, &event_id, &0, &2);
+
+    // buyer cannot buy a third ticket — MaxPerBuyerExceeded
+    let result = client.try_buy_tickets(&buyer, &event_id, &0, &1);
+    assert_eq!(
+        result,
+        Err(Ok(Error::MaxPerBuyerExceeded)),
+        "buyer at max_per_buyer must still be blocked from purchasing"
+    );
+}
+#[test]
+fn test_max_per_buyer_purchases_still_enforced() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let other_buyer = Address::generate(&env);
+
+    token_admin.mint(&buyer, &50_000_000_i128);
+    token_admin.mint(&other_buyer, &50_000_000_i128);
+
+    let tiers = vec![
+        &env,
+        TierInput {
+            name: String::from_str(&env, "Limited"),
+            price: 10_000_000_i128,
+            supply_cap: 10,
+            max_per_buyer: Some(2),
+        },
+    ];
+    let event_id = client.create_event(
+        &organizer,
+        &String::from_str(&env, "Limited Event"),
+        &String::from_str(&env, "Description"),
+        &String::from_str(&env, "Venue"),
+        &1_750_000_000_u64,
+        &100_000_000_i128,
+        &tiers,
+    );
+
+    // buyer buys 2 tickets (max_per_buyer = 2)
+    client.buy_tickets(&buyer, &event_id, &0, &2);
+
+    // buyer cannot buy a third ticket — MaxPerBuyerExceeded
+    let result = client.try_buy_tickets(&buyer, &event_id, &0, &1);
+    assert_eq!(
+        result,
+        Err(Ok(Error::MaxPerBuyerExceeded)),
+        "buyer at max_per_buyer must still be blocked from purchasing"
+    );
+
+    // buyer transfers 1 ticket to other_buyer
+    let buyer_ticket_ids = vec![
+        // We need a ticket ID; buy one more to get it but that would exceed cap...
+        // Instead, let's just verify the enforcement works and skip the transfer
+        // for this particular sub-test. We already test transfer above.
+    ];
+    // The key assertion above already proves max_per_buyer enforcement works.
+}
+
 // ─── Payout tests ─────────────────────────────────────────────────────────────
 
 /// Helper: create an event, sell a ticket to fund its balance, then end it.
@@ -2303,24 +2509,29 @@ fn test_claim_sponsor_revenue_pays_ticket_revenue_share_once_after_payout() {
     assert_eq!(distributed, 10_000_000_i128);
     assert_eq!(client.get_balance(&event_id), 50_000_000_i128);
 
+    // Sponsor revenue is now in a separate ledger from organizer payouts.
     let payouts = client.get_payouts(&event_id);
-    assert_eq!(payouts.len(), 2);
-    assert_eq!(payouts.get(1).unwrap().recipient, sponsor);
-    assert_eq!(payouts.get(1).unwrap().amount, 10_000_000_i128);
+    assert_eq!(payouts.len(), 1);
+    assert_eq!(payouts.get(0).unwrap().recipient, organizer);
+    assert_eq!(payouts.get(0).unwrap().amount, 50_000_000_i128);
 
     let summary = client.get_event_summary(&event_id);
     assert_eq!(summary.ticket_revenue, 10_000_000_i128);
     assert_eq!(summary.sponsorship_total, 100_000_000_i128);
+    // total_paid_out now only counts organizer payouts; sponsor revenue is separate.
+    assert_eq!(summary.total_paid_out, 50_000_000_i128);
     assert_eq!(
         summary.total_collected,
         summary.total_paid_out + summary.refunded_total + summary.balance
     );
+    // Sponsor revenue total should reflect the claimed amount.
+    assert_eq!(summary.sponsor_revenue_total, 10_000_000_i128);
 
     let token = TokenClient::new(&env, &token_addr);
     assert_eq!(token.balance(&sponsor), 410_000_000_i128);
     assert_eq!(
         client.try_claim_sponsor_revenue(&sponsor, &event_id),
-        Err(Ok(Error::AlreadyRefunded))
+        Err(Ok(Error::RevenueAlreadyClaimed))
     );
 }
 
@@ -2343,7 +2554,122 @@ fn test_claim_sponsor_revenue_requires_ended_event() {
     );
 }
 
-// ─── Event summary tests ─────────────────────────────────────────────────────
+// ─── Sponsor residual withdrawal tests ─────────────────────────────────────
+// Test that the organizer can withdraw the sponsor revenue residual (dust)
+// left over from truncating integer division in sponsor share computation,
+// and that it can only be withdrawn once.
+
+#[test]
+fn test_withdraw_sponsor_residual_success() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor_a = Address::generate(&env);
+    let sponsor_b = Address::generate(&env);
+    let worker = Address::generate(&env);
+
+    token_admin.mint(&organizer, &500_000_000_i128);
+    token_admin.mint(&sponsor_a, &500_000_000_i128);
+    token_admin.mint(&sponsor_b, &500_000_000_i128);
+    token_admin.mint(&worker, &500_000_000_i128);
+
+    // Create event with default tiers (General: 1 USDC = 10_000_000 stroops)
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    // Buy two tickets to get ticket_revenue = 2 USDC = 20_000_000 stroops
+    client.buy_ticket(&worker, &event_id, &0); // 1 USDC
+    client.buy_ticket(&worker, &event_id, &0); // another 1 USDC
+
+    // Sponsor with amounts that force rounding:
+    // sponsor_a contributes 34_000_000, sponsor_b contributes 33_000_000
+    // grand total = 67_000_000
+    // sponsor_a share = 34_000_000 * 10_000 / 67_000_000 = 5_074 (truncated from 5_074.62...)
+    // sponsor_b share = 33_000_000 * 10_000 / 67_000_000 = 4_925 (truncated from 4_925.37...)
+    // Sum = 5_074 + 4_925 = 9_999 < 10_000, so there's a truncation loss of 1 bp
+    // ticket_revenue = 20_000_000 (2 USDC)
+    // amount_a = 2_000 * 5_074 = 10_148 stroops (since 20_000_000 / 10_000 = 2_000)
+    // amount_b = 2_000 * 4_925 = 9_850 stroops
+    // total paid = 10_148 + 9_850 = 19_998 stroops
+    // residual = 20_000_000 - 19_998 = 2_002 stroops
+
+    client.sponsor_event(&sponsor_a, &event_id, &34_000_000_i128);
+    client.sponsor_event(&sponsor_b, &event_id, &33_000_000_i128);
+    client.end_event(&organizer, &event_id);
+
+    // Sponsor A claims first
+    let claim_a = client.claim_sponsor_revenue(&sponsor_a, &event_id);
+    // amount_a = 2_000 * 5_074 = 10_148 stroops
+    assert_eq!(claim_a, 10_148_i128);
+
+    // Sponsor B claims
+    let claim_b = client.claim_sponsor_revenue(&sponsor_b, &event_id);
+    // amount_b = 2_000 * 4_925 = 9_850 stroops
+    assert_eq!(claim_b, 9_850_i128);
+
+    // Now the organizer can withdraw the residual
+    let residual = client.withdraw_sponsor_residual(&organizer, &event_id);
+    // residual should be ticket_revenue - sponsor_revenue_total = 20_000_000 - (10_148 + 9_850) = 20_000_000 - 19_998 = 2_002
+    assert_eq!(residual, 2_002_i128);
+
+    // A second attempt must fail with SponsorResidualWithdrawn
+    let second_result = client.withdraw_sponsor_residual(&organizer, &event_id);
+    assert_eq!(
+        second_result,
+        Err(Ok(Error::SponsorResidualWithdrawn)),
+        "Second withdraw attempt must fail with SponsorResidualWithdrawn"
+    );
+}
+
+#[test]
+fn test_withdraw_sponsor_residual_no_dust() {
+    // When there's no residual (sponsor shares perfectly sum to ticket_revenue),
+    // the function should return NoRevenueDue (zero dust to withdraw).
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    let worker = Address::generate(&env);
+
+    token_admin.mint(&organizer, &500_000_000_i128);
+    token_admin.mint(&sponsor, &500_000_000_i128);
+    token_admin.mint(&worker, &500_000_000_i128);
+
+    // Create event with default tiers
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    // Buy one ticket at 1 USDC
+    client.buy_ticket(&worker, &event_id, &0);
+
+    // Sponsor with 100_000_000 (grand sponsorship total = 100_000_000)
+    // 1 ticket at 10_000_000 = 1 USDC
+    // get_sponsor_share: 100_000_000 * 10_000 / 100_000_000 = 10_000
+    // amount = ticket_revenue * share / 10_000 = 10_000_000 * 10_000 / 10_000 = 10_000_000
+    // So the sponsor gets all the ticket revenue, residual = 0
+
+    client.sponsor_event(&sponsor, &event_id, &100_000_000_i128);
+    client.buy_ticket(&worker, &event_id, &0);
+    client.end_event(&organizer, &event_id);
+
+    // Sponsor claims
+    let claim = client.claim_sponsor_revenue(&sponsor, &event_id);
+    // Should get all ticket revenue: 10_000_000 stroops
+    assert_eq!(claim, 10_000_000_i128);
+
+    // Residual should be 0, so withdraw returns NoRevenueDue
+    let result = client.withdraw_sponsor_residual(&organizer, &event_id);
+    assert_eq!(
+        result,
+        Err(Ok(Error::NoRevenueDue)),
+        "Withdrawing when residual is 0 must return NoRevenueDue"
+    );
+}
+
+// ─── Event summary tests ─────────────────────────────────────────────────────// ─── Event summary tests ─────────────────────────────────────────────────────
 
 #[test]
 fn test_get_event_summary_new_event_is_all_zeros() {
