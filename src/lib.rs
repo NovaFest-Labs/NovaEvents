@@ -440,6 +440,7 @@ fn increment_tier_buyer_count(
     let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
     let updated = count.checked_add(1).ok_or(Error::MaxPerBuyerExceeded)?;
     env.storage().persistent().set(&key, &updated);
+    bump_ttl(env, &key);
     Ok(())
 }
 
@@ -448,6 +449,7 @@ fn decrement_tier_buyer_count(env: &Env, event_id: u32, ticket: &Ticket, owner: 
     let count: u32 = env.storage().persistent().get(&key).unwrap_or(0);
     if count > 0 {
         env.storage().persistent().set(&key, &(count - 1));
+        bump_ttl(env, &key);
     }
 }
 
@@ -513,7 +515,10 @@ fn payout_inner(
     }
 
     // Deduct from event balance and persist.
-    event.balance -= amount;
+    event.balance = event
+        .balance
+        .checked_sub(amount)
+        .ok_or(Error::InsufficientBalance)?;
     env.storage()
         .persistent()
         .set(&DataKey::Event(event_id), &event);
@@ -580,7 +585,7 @@ fn claim_ticket_refund_inner(
         .ok_or(Error::TiersNotFound)?;
     let amount = tiers
         .get(ticket.tier_index)
-        .expect("ticket tier index must exist")
+        .ok_or(Error::TiersNotFound)?
         .price;
     if amount > event.balance {
         return Err(Error::InsufficientBalance);
@@ -595,7 +600,10 @@ fn claim_ticket_refund_inner(
     bump_ttl(env, &refunded_key);
     bump_refunded_total(env, event_id, amount);
     bump_ttl(env, &DataKey::RefundedTotal(event_id));
-    event.balance -= amount;
+    event.balance = event
+        .balance
+        .checked_sub(amount)
+        .ok_or(Error::InsufficientBalance)?;
     env.storage()
         .persistent()
         .set(&DataKey::Event(event_id), &event);
@@ -835,8 +843,7 @@ impl NovaEventsContract {
         if date_unix < env.ledger().timestamp() {
             return Err(Error::DateInPast);
         }
-        for i in 0..tiers.len() {
-            let t: TierInput = tiers.get(i).unwrap();
+        for t in tiers.iter() {
             if t.price <= 0 {
                 return Err(Error::InvalidTierPrice);
             }
@@ -899,8 +906,7 @@ impl NovaEventsContract {
         );
 
         let mut tier_list: Vec<TicketTier> = Vec::new(&env);
-        for i in 0..tiers.len() {
-            let t: TierInput = tiers.get(i).unwrap();
+        for t in tiers.iter() {
             tier_list.push_back(TicketTier {
                 name: t.name,
                 price: t.price,
@@ -1132,8 +1138,12 @@ impl NovaEventsContract {
         env.storage()
             .persistent()
             .set(&buyer_count_key, &new_buyer_count);
+        bump_ttl(&env, &buyer_count_key);
 
-        event.balance += total_price;
+        event.balance = event
+            .balance
+            .checked_add(total_price)
+            .ok_or(Error::InvalidAmount)?;
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
@@ -1437,7 +1447,10 @@ impl NovaEventsContract {
         bump_ttl(&env, &refunded_key);
         bump_refunded_total(&env, event_id, amount);
         bump_ttl(&env, &DataKey::RefundedTotal(event_id));
-        event.balance -= amount;
+        event.balance = event
+            .balance
+            .checked_sub(amount)
+            .ok_or(Error::InsufficientBalance)?;
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
@@ -1772,7 +1785,10 @@ impl NovaEventsContract {
             .set(&DataKey::Sponsorships(event_id), &sponsorships);
         bump_ttl(&env, &DataKey::Sponsorships(event_id));
 
-        event.balance += amount;
+        event.balance = event
+            .balance
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)?;
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
@@ -1901,7 +1917,10 @@ impl NovaEventsContract {
             return Err(Error::TooManyPayouts);
         }
 
-        event.balance -= amount;
+        event.balance = event
+            .balance
+            .checked_sub(amount)
+            .ok_or(Error::InsufficientBalance)?;
         env.storage()
             .persistent()
             .set(&DataKey::Event(event_id), &event);
@@ -2337,9 +2356,14 @@ impl NovaEventsContract {
             .ok_or(Error::TiersNotFound)?;
 
         let mut ticket_revenue: i128 = 0;
-        for i in 0..tiers.len() {
-            let t: TicketTier = tiers.get(i).unwrap();
-            ticket_revenue += t.price * i128::from(t.tickets_sold);
+        for t in tiers.iter() {
+            let line = t
+                .price
+                .checked_mul(i128::from(t.tickets_sold))
+                .ok_or(Error::InvalidAmount)?;
+            ticket_revenue = ticket_revenue
+                .checked_add(line)
+                .ok_or(Error::InvalidAmount)?;
         }
 
         let sponsorships: Vec<Sponsorship> = env
@@ -2349,8 +2373,10 @@ impl NovaEventsContract {
             .unwrap_or_else(|| Vec::new(&env));
 
         let mut sponsorship_total: i128 = 0;
-        for i in 0..sponsorships.len() {
-            sponsorship_total += sponsorships.get(i).unwrap().amount;
+        for s in sponsorships.iter() {
+            sponsorship_total = sponsorship_total
+                .checked_add(s.amount)
+                .ok_or(Error::InvalidAmount)?;
         }
 
         let payouts: Vec<Payout> = env
@@ -2360,8 +2386,10 @@ impl NovaEventsContract {
             .unwrap_or_else(|| Vec::new(&env));
 
         let mut total_paid_out: i128 = 0;
-        for i in 0..payouts.len() {
-            total_paid_out += payouts.get(i).unwrap().amount;
+        for p in payouts.iter() {
+            total_paid_out = total_paid_out
+                .checked_add(p.amount)
+                .ok_or(Error::InvalidAmount)?;
         }
 
         let royalties: Vec<Royalty> = env
@@ -2371,8 +2399,10 @@ impl NovaEventsContract {
             .unwrap_or_else(|| Vec::new(&env));
 
         let mut royalty_total: i128 = 0;
-        for i in 0..royalties.len() {
-            royalty_total += royalties.get(i).unwrap().amount;
+        for r in royalties.iter() {
+            royalty_total = royalty_total
+                .checked_add(r.amount)
+                .ok_or(Error::InvalidAmount)?;
         }
 
         let refunded_total: i128 = env
@@ -2384,7 +2414,9 @@ impl NovaEventsContract {
         Ok(EventSummary {
             ticket_revenue,
             sponsorship_total,
-            total_collected: ticket_revenue + sponsorship_total,
+            total_collected: ticket_revenue
+                .checked_add(sponsorship_total)
+                .ok_or(Error::InvalidAmount)?,
             total_paid_out,
             balance: event.balance,
             refunded_total,
