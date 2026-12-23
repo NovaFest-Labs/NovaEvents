@@ -6,7 +6,7 @@ Thanks for considering a contribution. This guide covers everything you need to 
 
 NovaEvents is a Soroban smart contract (Rust) for transparent event management on Stellar. Every financial action — sponsor contributions, ticket sales, and worker payouts — settles on-chain through a single contract that serves as the public ledger for an event.
 
-If you haven't read the README, do that first. It explains the roles, the transparency thesis, and the overall architecture.
+If you haven't read the README, do that first. It explains the roles, the transparency thesis, and the overall architecture. Notable changes to each release are recorded in [CHANGELOG.md](./CHANGELOG.md); update it in the same PR as your change when it alters the contract or SDK surface.
 
 ## Before you start
 
@@ -151,18 +151,22 @@ The following versions must agree, or the workflow will fail:
    vim Cargo.toml
    ```
 
-2. **Run the E2E lifecycle test to verify the contract works:**
+2. **Update the changelog:** move the `[Unreleased]` entries in
+   [CHANGELOG.md](./CHANGELOG.md) into a new versioned section matching the
+   tag, and leave a fresh empty `[Unreleased]` section above it.
+
+3. **Run the E2E lifecycle test to verify the contract works:**
    ```bash
    ./scripts/e2e_lifecycle.sh --network testnet
    ```
 
-3. **Commit the version bump:**
+4. **Commit the version bump:**
    ```bash
-   git add Cargo.toml
+   git add Cargo.toml CHANGELOG.md
    git commit -m "Bump version to X.Y.Z"
    ```
 
-4. **Create and push the tag:**
+5. **Create and push the tag:**
    ```bash
    git tag vX.Y.Z
    git push origin vX.Y.Z

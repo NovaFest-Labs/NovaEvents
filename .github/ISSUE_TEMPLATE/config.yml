@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & discussions
+    url: https://github.com/NovaFest-Labs/NovaEvents/discussions
+    about: Ask questions and discuss ideas before opening an issue.
+  - name: Contributing guide
+    url: https://github.com/NovaFest-Labs/NovaEvents/blob/main/CONTRIBUTING.md
+    about: Read the contribution guide before picking up an issue.

@@ -20,6 +20,31 @@ import {
 
 import { nativeToScVal, scValToNative, xdr } from "@stellar/stellar-sdk";
 
+// Option<u32> re-encoders matching the SDK's encoding of Option<u32> as a
+// zero- or one-element vector, mirroring the private helpers in index.ts.
+
+function optionalU32ToScVal(value: number | null | undefined): xdr.ScVal {
+  if (value === null || value === undefined) {
+    return xdr.ScVal.scvVec([]);
+  }
+  return xdr.ScVal.scvVec([nativeToScVal(value, { type: "u32" })]);
+}
+
+function scValToOptionalU32(
+  native: Record<string, unknown>,
+  key: string
+): number | null {
+  const raw = native[key];
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const vec = raw as unknown[];
+  if (!Array.isArray(vec) || vec.length === 0) {
+    return null;
+  }
+  return vec[0] as number;
+}
+
 function addressToScVal(address: string): xdr.ScVal {
   return nativeToScVal(Address.fromString(address), { type: "address" });
 }
@@ -37,6 +62,10 @@ function tierInputToScVal(tier: TierInput): xdr.ScVal {
     new xdr.ScMapEntry({
       key: xdr.ScVal.scvSymbol("supply_cap"),
       val: nativeToScVal(tier.supply_cap, { type: "u32" }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("max_per_buyer"),
+      val: optionalU32ToScVal(tier.max_per_buyer),
     }),
   ]);
 }
@@ -70,6 +99,7 @@ function scValToTicketTier(val: xdr.ScVal): TicketTier {
     price: native["price"] as bigint,
     supply_cap: native["supply_cap"] as number,
     tickets_sold: native["tickets_sold"] as number,
+    max_per_buyer: scValToOptionalU32(native, "max_per_buyer"),
   };
 }
 
@@ -190,6 +220,7 @@ describe("XDR Encoding", () => {
         name: "Early Bird",
         price: 50000000n, // 5 USDC
         supply_cap: 50,
+        max_per_buyer: 2,
       };
 
       const result = tierInputToScVal(tier);
@@ -198,6 +229,26 @@ describe("XDR Encoding", () => {
       const native = scValToNative(result) as Record<string, unknown>;
       expect(native.name).toBe("Early Bird");
       expect(native.supply_cap).toBe(50);
+      const cap = native.max_per_buyer as unknown[];
+      expect(Array.isArray(cap)).toBe(true);
+      expect(cap.length).toBe(1);
+      expect(Number(cap[0])).toBe(2);
+    });
+
+    it("omits the per-buyer cap when it is not set", () => {
+      const tier: TierInput = {
+        name: "General",
+        price: 10000000n,
+        supply_cap: 100,
+      };
+
+      const result = tierInputToScVal(tier);
+
+      expect(result.type()).toBe(xdr.ScValType.SC_MAP);
+      const native = scValToNative(result) as Record<string, unknown>;
+      const cap = native.max_per_buyer as unknown[];
+      expect(Array.isArray(cap)).toBe(true);
+      expect(cap.length).toBe(0);
     });
   });
 
@@ -268,6 +319,7 @@ describe("XDR Decoding", () => {
         price: 100000000n,
         supply_cap: 100,
         tickets_sold: 50,
+        max_per_buyer: [2],
       });
 
       const result = scValToTicketTier(mockVal);
@@ -276,6 +328,7 @@ describe("XDR Decoding", () => {
       expect(result.price).toBe(100000000n);
       expect(result.supply_cap).toBe(100);
       expect(result.tickets_sold).toBe(50);
+      expect(result.max_per_buyer).toBe(2);
     });
 
     it("decodes tier with zero sales", () => {
@@ -284,11 +337,13 @@ describe("XDR Decoding", () => {
         price: 50000000n,
         supply_cap: 100,
         tickets_sold: 0,
+        max_per_buyer: [],
       });
 
       const result = scValToTicketTier(mockVal);
 
       expect(result.tickets_sold).toBe(0);
+      expect(result.max_per_buyer).toBeNull();
     });
   });
 
