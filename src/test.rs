@@ -4492,3 +4492,42 @@ fn test_propose_admin_requires_current_admin_not_proposed_auth() {
     let result = client.try_propose_admin(&impostor, &proposed);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 }
+
+/// Guards the `ERR_*` constants in `scripts/e2e_lifecycle.sh` against drifting
+/// from the `Error` enum: each constant must name an existing variant and carry
+/// its exact discriminant.
+#[test]
+fn e2e_script_error_codes_match_contract_enum() {
+    let lib = include_str!("lib.rs");
+    let script = include_str!("../scripts/e2e_lifecycle.sh");
+
+    let enum_body = lib
+        .split("pub enum Error {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap();
+    let variants: std::collections::HashMap<std::string::String, u32> = enum_body
+        .lines()
+        .filter_map(|line| {
+            let (name, code) = line.trim().trim_end_matches(',').split_once(" = ")?;
+            Some((name.to_lowercase(), code.parse().ok()?))
+        })
+        .collect();
+
+    let mut checked = 0;
+    for line in script.lines() {
+        let Some(rest) = line.trim().strip_prefix("readonly ERR_") else {
+            continue;
+        };
+        let (name, value) = rest.split_once('=').unwrap();
+        let value: u32 = value.trim().parse().unwrap();
+        let variant = name.replace('_', "").to_lowercase();
+        assert_eq!(
+            variants.get(&variant),
+            Some(&value),
+            "ERR_{name} in e2e_lifecycle.sh does not match Error::{variant} in src/lib.rs"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no ERR_* constants found in e2e_lifecycle.sh");
+}

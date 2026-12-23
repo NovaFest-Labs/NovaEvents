@@ -81,10 +81,12 @@ catch deployment- or ABI-level breakage.
 through a full event lifecycle using only the Stellar CLI and RPC:
 
 ```
-deploy -> initialize -> create_event -> buy_ticket -> transfer_ticket
-       -> redeem_ticket -> sponsor_event -> end_event -> payout
+deploy -> initialize -> get_contract_version/get_limits -> create_event
+       -> bump_event_ttl -> buy_ticket -> transfer_ticket -> redeem_ticket
+       -> sponsor_event -> end_event -> payout
        -> create_event -> cancel_event -> claim_ticket_refund
-       -> claim_sponsorship_refund
+       -> batch_claim_ticket_refunds -> claim_sponsorship_refund
+       -> propose_admin -> accept_admin
 ```
 
 At every stage it asserts both the happy path and the expected `#[contracterror]`
@@ -189,6 +191,19 @@ The release workflow verifies the WASM is deployable by inspecting its interface
 4. Run `cargo test` and make sure everything passes. If you changed a public
    entrypoint's signature, also run `scripts/e2e_lifecycle.sh --network testnet`.
 5. Open a pull request against `main`. Fill in the PR description: what changed, why, and how you tested it.
+
+## Dependencies
+
+`soroban-sdk` is declared as a caret requirement on its major version, and
+`Cargo.lock` pins the exact version that CI builds against. CI runs every Rust
+step with `--locked`, so a change that would alter resolution fails the build
+instead of silently rewriting the lockfile. Review the `Cargo.lock` diff in any
+PR that touches dependencies.
+
+Bump the SDK major only on purpose, in its own PR, and never bundled with
+feature work. Majors often change the event and storage APIs this contract
+uses, so such a PR must also pass `scripts/e2e_lifecycle.sh --network testnet`
+before merging.
 
 ## Code standards
 

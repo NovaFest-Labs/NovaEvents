@@ -73,6 +73,8 @@ This repository is built and contributed to in stages. The **core** is implement
 - Ticket transfer, plus per-event resale rules (price cap and organizer royalty)
 - An aggregated financial summary per event, so an auditor can verify collected vs. paid-out funds in one call
 - Emergency pause / unpause controls for the contract admin
+- Per-event pause / unpause by the event's organizer (`pause_event`, `unpause_event`, `is_event_paused`), independent of the contract-wide pause
+- Paginated organizer event listings (`get_events_by_org_paged`, `get_org_events_by_status_paged`), with page size capped at 100
 - Read access to event state, sponsorships, payouts, royalties, and ticket records
 - Two-step admin transfer: `propose_admin` and `accept_admin`
 - Introspection queries for the contract version and its public input limits (`get_contract_version`, `get_limits`, including the event name, description, and venue length caps)
